@@ -16,6 +16,7 @@ ExecStart=/opt/kraken-rs/bin/kraken-feed
 Restart=on-failure
 RestartSec=5s
 KillSignal=SIGINT
+TimeoutStartSec=180s
 TimeoutStopSec=45s
 
 # The feed may accept many local TCP clients and writes a daily journal.
