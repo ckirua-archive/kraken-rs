@@ -69,7 +69,27 @@ impl<T: RestTransport> MetadataDiscovery<T> {
         let mut metadata = accepted.into_iter().map(|a| MetadataSymbol { key: kraken_types::MarketKey::future(a.symbol), instrument_type: a.instrument_type, category: a.category, base: None, quote: None, wsname: None, tradeable: true, is_expired: false, online: true }).collect::<Vec<_>>();
         let mut spots = Vec::new();
         if let Some(filter) = &self.spot_filter {
-            if let Ok(value) = self.transport.request(RestRequest::SpotAssetPairs).await { spots = parse_spot_asset_pairs(&value)?; for a in filter_spot(&spots, filter) { metadata.push(MetadataSymbol { key: kraken_types::MarketKey::spot(a.symbol), instrument_type: "spot".into(), category: None, base: Some(a.base), quote: Some(a.quote), wsname: Some(a.wsname), tradeable: true, is_expired: false, online: true }); } }
+            if let Ok(value) = self.transport.request(RestRequest::SpotAssetPairs).await {
+                spots = parse_spot_asset_pairs(&value)?;
+                for pair in &mut spots {
+                    if pair.country_code.is_none() {
+                        pair.country_code = Some(filter.country_code.clone());
+                    }
+                }
+                for a in filter_spot(&spots, filter) {
+                    metadata.push(MetadataSymbol {
+                        key: kraken_types::MarketKey::spot(a.wsname.clone()),
+                        instrument_type: "spot".into(),
+                        category: None,
+                        base: Some(a.base),
+                        quote: Some(a.quote),
+                        wsname: Some(a.wsname),
+                        tradeable: true,
+                        is_expired: false,
+                        online: true,
+                    });
+                }
+            }
         }
         metadata.sort_by(|a,b| a.key.cmp(&b.key));
         let registry = SymbolRegistry::from_metadata(metadata).map_err(|e| DiscoveryError::Registry(e.to_string()))?;

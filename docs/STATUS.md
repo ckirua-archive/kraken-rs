@@ -155,6 +155,29 @@ must be treated as delivery failures. These runtime semantics are implemented;
 the live feed-managed HTTP smoke and accelerated production installation are
 validated, while long-term durability remains untested.
 
+### Instrument metadata persistence
+
+Instrument metadata is durably stored only for a ClickHouse-enabled live
+startup: the initial runtime-filtered registry snapshot is projected into one
+row per symbol in `kraken_eu.instruments`. The table is a
+`ReplacingMergeTree(observed_at_ms)` keyed by `(symbol_id, symbol)` and stores
+`market_kind`, `symbol`, `instrument_type`, `category`, `base`, `quote`,
+`wsname`, `tradeable`, `is_expired`, `online`, `observed_at_ms`, and
+`metadata_json`.
+
+This is conditional storage: with `KRAKEN_CLICKHOUSE_ENABLED=false` (the
+default), no `kraken_eu.instruments` insert is attempted. With ClickHouse
+enabled, the snapshot insert completes before WebSocket ingestion begins; a
+metadata persistence error fails startup closed rather than allowing the feed
+to run while claiming the registry was durably stored. `feed_events` remains
+event storage and is not the instrument metadata table.
+
+The implemented behavior is one startup registry snapshot, not a periodic
+metadata refresh or a historical registry-diff stream. Future refresh/diff
+history is not currently persisted. The accelerated production installation
+and short soak validate the deployed path, but long-term ClickHouse durability
+and failure-recovery qualification remain outstanding.
+
 ## Implementation order
 
 1. `feat/scaffold` — landed

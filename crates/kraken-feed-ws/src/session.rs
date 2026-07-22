@@ -235,7 +235,9 @@ pub fn decode_spot_v2_message(text: &str) -> Result<SpotUpdate, SessionError> {
         || value.get("channel").and_then(Value::as_str) == Some("heartbeat") {
         return Ok(SpotUpdate::Heartbeat);
     }
-    if value.get("channel").and_then(Value::as_str).is_some() && value.get("data").is_some() {
+    if value.get("channel").and_then(Value::as_str).is_some()
+        && value.get("channel").and_then(Value::as_str) != Some("status")
+        && value.get("data").is_some() {
         return Ok(SpotUpdate::Data(value));
     }
     Ok(SpotUpdate::Unknown(value))

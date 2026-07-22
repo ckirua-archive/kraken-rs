@@ -20,9 +20,11 @@ use kraken_feed_ws::{
     FuturesUpdate, FuturesWsConfig, FuturesWsSession, SpotFeed, SpotSubscription, SpotUpdate,
     SpotWsV2Config, SpotWsV2Session,
 };
-use kraken_clickhouse::ClickHouseConfig;
-use kraken_types::{FeedChannel, MarketKind, SubscriptionKey, SymbolRegistry};
-use persistence::{FanoutSink, PersistenceConfig, ReqwestClickHouseTransport};
+use kraken_clickhouse::{encode_instruments_json_each_rows, ClickHouseConfig};
+use kraken_types::{FeedChannel, MarketKind, RegistrySnapshot, SubscriptionKey, SymbolRegistry};
+use persistence::{
+    FanoutSink, JsonEachRowTransport, PersistenceConfig, ReqwestClickHouseTransport,
+};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -33,7 +35,12 @@ use tokio::sync::{watch, RwLock};
 /// any network transport is used.
 pub async fn run_live(config: FeedConfig, registry: SymbolRegistry) -> Result<(), std::io::Error> {
     let spot_symbols = spot_runtime_symbols(&registry, config.spot_enabled, config.spot_max_pairs);
-    let futures_registry = futures_runtime_registry(registry, config.futures_max_instruments)?;
+    let futures_registry = futures_runtime_registry(registry.clone(), config.futures_max_instruments)?;
+    let instrument_snapshot = if config.clickhouse_enabled {
+        Some(runtime_registry_snapshot(&registry, &futures_registry, &spot_symbols)?)
+    } else {
+        None
+    };
     let core = Arc::new(RwLock::new(
         FeedCore::from_registry(futures_registry)
             .map_err(|e| std::io::Error::other(e.to_string()))?,
@@ -41,7 +48,7 @@ pub async fn run_live(config: FeedConfig, registry: SymbolRegistry) -> Result<()
     let persistence = PersistenceConfig::new(config.journal_path.clone())
         .with_queue_capacity(config.persistence_queue_capacity)
         .with_batch_size(config.persistence_batch_size);
-    let sink = if config.clickhouse_enabled {
+    let (sink, clickhouse, clickhouse_transport) = if config.clickhouse_enabled {
         if config.clickhouse_host.trim().is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -69,20 +76,52 @@ pub async fn run_live(config: FeedConfig, registry: SymbolRegistry) -> Result<()
             config.clickhouse_database.clone(),
             "feed_events",
         );
-        let transport = ReqwestClickHouseTransport::new(
-            config.clickhouse_user.clone(),
-            config.clickhouse_password.clone(),
-            Duration::from_secs(30),
+        let transport = Arc::new(
+            ReqwestClickHouseTransport::new(
+                config.clickhouse_user.clone(),
+                config.clickhouse_password.clone(),
+                Duration::from_secs(30),
+            )
+            .map_err(|e| {
+                std::io::Error::other(format!("ClickHouse transport setup failed: {e}"))
+            })?,
+        );
+        let sink = FanoutSink::start(
+            persistence.with_clickhouse(clickhouse.clone()),
+            Some(transport.clone()),
         )
-        .map_err(|e| std::io::Error::other(format!("ClickHouse transport setup failed: {e}")))?;
-        FanoutSink::start(
-            persistence.with_clickhouse(clickhouse),
-            Some(Arc::new(transport)),
-        )
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        (sink, Some(clickhouse), Some(transport))
     } else {
-        FanoutSink::start_journal(persistence)
+        (
+            FanoutSink::start_journal(persistence)
+                .map_err(|e| std::io::Error::other(e.to_string()))?,
+            None,
+            None,
+        )
+    };
+    if let (Some(instrument_snapshot), Some(clickhouse), Some(transport)) =
+        (&instrument_snapshot, &clickhouse, &clickhouse_transport)
+    {
+        let body = match encode_instruments_json_each_rows(instrument_snapshot, now_ms()) {
+            Ok(body) => body,
+            Err(error) => {
+                let _ = sink.shutdown().await;
+                return Err(std::io::Error::other(format!(
+                    "ClickHouse instruments projection failed: {error}"
+                )));
+            }
+        };
+        if let Err(error) = transport
+            .send_batch(clickhouse.instruments_insert_url(), body)
+            .await
+        {
+            let _ = sink.shutdown().await;
+            return Err(std::io::Error::other(format!(
+                "ClickHouse instruments startup insert failed: {error}"
+            )));
+        }
     }
-    .map_err(|e| std::io::Error::other(e.to_string()))?;
     let feed_listener = tokio::net::TcpListener::bind((config.feed_host.as_str(), config.feed_port)).await?;
     let health_listener = tokio::net::TcpListener::bind((config.health_host.as_str(), config.health_port)).await?;
     let feed = FeedServer::new(core.clone()).with_max_frame(config.tcp_max_frame_bytes);
@@ -176,6 +215,23 @@ fn futures_runtime_registry(registry: SymbolRegistry, max: Option<usize>) -> Res
         .collect::<Vec<_>>();
     SymbolRegistry::new(symbols).map_err(|error| std::io::Error::other(error.to_string()))
 }
+fn runtime_registry_snapshot(
+    registry: &SymbolRegistry,
+    futures_registry: &SymbolRegistry,
+    spot_symbols: &[String],
+) -> Result<RegistrySnapshot, std::io::Error> {
+    let mut symbols = futures_registry.snapshot().symbols;
+    symbols.extend(
+        spot_symbols
+            .iter()
+            .filter_map(|symbol| registry.lookup_symbol(symbol))
+            .cloned(),
+    );
+    SymbolRegistry::new(symbols)
+        .map(|registry| registry.snapshot())
+        .map_err(|error| std::io::Error::other(error.to_string()))
+}
+
 
 fn spot_runtime_symbols(
     registry: &SymbolRegistry,

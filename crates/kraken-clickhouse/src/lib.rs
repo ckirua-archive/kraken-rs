@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
 use kraken_journal::JournalRecord;
-use kraken_types::FeedEvent;
+use kraken_types::{FeedEvent, RegistrySnapshot, Symbol};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const DEFAULT_DATABASE: &str = "kraken_eu";
 pub const DEFAULT_TABLE: &str = "feed_events";
+pub const INSTRUMENTS_TABLE: &str = "instruments";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClickHouseConfig {
@@ -43,6 +44,20 @@ impl ClickHouseConfig {
             percent_encode(&query)
         )
     }
+
+    /// Build the INSERT URL for the durable registry metadata table.
+    pub fn instruments_insert_url(&self) -> String {
+        let query = format!(
+            "INSERT INTO {} FORMAT JSONEachRow",
+            quote_identifier(INSTRUMENTS_TABLE)
+        );
+        format!(
+            "{}/?database={}&query={}",
+            self.endpoint,
+            percent_encode(&self.database),
+            percent_encode(&query)
+        )
+    }
 }
 
 #[derive(Debug, Error)]
@@ -68,6 +83,85 @@ struct FeedEventRow<'a> {
     /// Keep the normalized event as JSON text so new event fields remain
     /// forwards-compatible without changing the table schema.
     payload: String,
+}
+
+#[derive(Debug, Serialize)]
+struct InstrumentRow<'a> {
+    symbol_id: u64,
+    market_kind: String,
+    symbol: &'a str,
+    instrument_type: &'a str,
+    category: &'a str,
+    base: &'a str,
+    quote: String,
+    wsname: &'a str,
+    tradeable: u8,
+    is_expired: u8,
+    online: u8,
+    observed_at_ms: u64,
+    metadata_json: String,
+}
+
+/// Project one registry symbol into the stable `instruments` JSONEachRow shape.
+pub fn project_instrument(
+    symbol: &Symbol,
+    observed_at_ms: u64,
+) -> Result<ProjectionRow, ClickHouseError> {
+    let metadata_json = serde_json::to_string(symbol)?;
+    let row = InstrumentRow {
+        symbol_id: symbol.id.value(),
+        market_kind: symbol.key.kind.to_string(),
+        symbol: symbol.symbol(),
+        instrument_type: &symbol.instrument_type,
+        category: symbol.category.as_deref().unwrap_or_default(),
+        base: symbol.base.as_deref().unwrap_or_default(),
+        quote: symbol
+            .quote
+            .map(|quote| quote.to_string())
+            .unwrap_or_default(),
+        wsname: symbol.wsname.as_deref().unwrap_or_default(),
+        tradeable: u8::from(symbol.tradeable),
+        is_expired: u8::from(symbol.is_expired),
+        online: u8::from(symbol.online),
+        observed_at_ms,
+        metadata_json,
+    };
+    Ok(ProjectionRow {
+        table: INSTRUMENTS_TABLE,
+        row: serde_json::to_string(&row)?,
+    })
+}
+
+/// Project every symbol in a registry snapshot in snapshot order.
+pub fn project_instruments(
+    snapshot: &RegistrySnapshot,
+    observed_at_ms: u64,
+) -> Result<Vec<ProjectionRow>, ClickHouseError> {
+    snapshot
+        .symbols
+        .iter()
+        .map(|symbol| project_instrument(symbol, observed_at_ms))
+        .collect()
+}
+
+/// Encode one registry symbol as one newline-terminated JSONEachRow line.
+pub fn encode_instrument_json_each_row(
+    symbol: &Symbol,
+    observed_at_ms: u64,
+) -> Result<String, ClickHouseError> {
+    Ok(project_instrument(symbol, observed_at_ms)?.row + "\n")
+}
+
+/// Encode all registry symbols as newline-terminated JSONEachRow lines.
+pub fn encode_instruments_json_each_rows(
+    snapshot: &RegistrySnapshot,
+    observed_at_ms: u64,
+) -> Result<String, ClickHouseError> {
+    let mut output = String::new();
+    for symbol in &snapshot.symbols {
+        output.push_str(&encode_instrument_json_each_row(symbol, observed_at_ms)?);
+    }
+    Ok(output)
 }
 
 /// Project one journal record into the stable `feed_events` JSONEachRow shape.
@@ -162,7 +256,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kraken_types::FeedEvent;
+    use kraken_types::{FeedEvent, MarketKey, MetadataSymbol, SymbolRegistry};
 
     fn trade() -> JournalRecord {
         JournalRecord::new(
@@ -198,12 +292,74 @@ mod tests {
     }
 
     #[test]
+    fn instruments_projection_has_one_row_per_symbol_and_empty_optionals() {
+        let snapshot = SymbolRegistry::from_metadata(vec![
+            MetadataSymbol::future("PF_XBTUSD", "perpetual"),
+            MetadataSymbol {
+                key: MarketKey::spot("X\"BT\\USD"),
+                instrument_type: "spot".to_owned(),
+                category: None,
+                base: None,
+                quote: None,
+                wsname: None,
+                tradeable: false,
+                is_expired: true,
+                online: false,
+            },
+        ])
+        .unwrap()
+        .snapshot();
+
+        let rows = project_instruments(&snapshot, 1_700_000_000_123).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.table == INSTRUMENTS_TABLE));
+
+        let value: serde_json::Value = serde_json::from_str(&rows[1].row).unwrap();
+        assert_eq!(value["market_kind"], "spot");
+        assert_eq!(value["symbol"], "X\"BT\\USD");
+        assert_eq!(value["category"], "");
+        assert_eq!(value["base"], "");
+        assert_eq!(value["quote"], "");
+        assert_eq!(value["wsname"], "");
+        assert_eq!(value["tradeable"], 0);
+        assert_eq!(value["is_expired"], 1);
+        assert_eq!(value["online"], 0);
+        assert_eq!(value["observed_at_ms"], 1_700_000_000_123u64);
+
+        let metadata: serde_json::Value =
+            serde_json::from_str(value["metadata_json"].as_str().unwrap()).unwrap();
+        assert_eq!(metadata["key"]["symbol"], "X\"BT\\USD");
+        assert_eq!(encode_instruments_json_each_rows(&snapshot, 7).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn instruments_projection_is_deterministic_and_url_targets_table() {
+        let snapshot = SymbolRegistry::from_metadata(vec![MetadataSymbol::future(
+            "PF_XBTUSD",
+            "perpetual",
+        )])
+        .unwrap()
+        .snapshot();
+        let first = encode_instruments_json_each_rows(&snapshot, 99).unwrap();
+        let second = encode_instruments_json_each_rows(&snapshot, 99).unwrap();
+        assert_eq!(first, second);
+
+        let config = ClickHouseConfig::kraken_eu("http://127.0.0.1:8123/");
+        assert!(config
+            .instruments_insert_url()
+            .contains("INSERT%20INTO%20%60instruments%60%20FORMAT%20JSONEachRow"));
+    }
+
+    #[test]
     fn schema_has_kraken_database_and_stable_order() {
         let schema = include_str!("../schema.sql");
         assert!(schema.contains("CREATE DATABASE IF NOT EXISTS `kraken_eu`"));
         assert!(schema.contains("timestamp DateTime64(3, 'UTC')"));
         assert!(schema.contains("symbol LowCardinality(String)"));
         assert!(schema.contains("event LowCardinality(String)"));
+        assert!(schema.contains("CREATE TABLE IF NOT EXISTS `kraken_eu`.`instruments`"));
+        assert!(schema.contains("ENGINE = ReplacingMergeTree(observed_at_ms)"));
+        assert!(schema.contains("ORDER BY (symbol_id, symbol)"));
         assert!(schema.contains("ORDER BY (symbol, timestamp, sequence)"));
     }
 }

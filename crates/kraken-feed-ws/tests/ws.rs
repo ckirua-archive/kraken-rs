@@ -1,4 +1,4 @@
-use kraken_feed_ws::{decode_futures_message, encode_futures_subscribe, encode_futures_unsubscribe, FuturesBookUpdate, FuturesFeed, FuturesSubscription, FuturesTickerUpdate, FuturesTradeUpdate, FuturesUpdate, FuturesWsConfig, MockTransport, SessionEvent, SpotWsV2Config, SubscriptionSession};
+use kraken_feed_ws::{decode_futures_message, decode_spot_v2_message, encode_futures_subscribe, encode_futures_unsubscribe, FuturesBookUpdate, FuturesFeed, FuturesSubscription, FuturesTickerUpdate, FuturesTradeUpdate, FuturesUpdate, FuturesWsConfig, MockTransport, SessionEvent, SpotUpdate, SpotWsV2Config, SubscriptionSession};
 use futures_util::StreamExt;
 use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
@@ -31,6 +31,12 @@ fn malformed_messages_fail_closed() {
     assert!(decode_futures_message("not-json", 0).is_err());
     assert!(decode_futures_message(r#"{"feed":"book","product_id":"PI_XBTUSD","bids":[{"price":"bad","qty":"1"}]}"#, 0).is_err());
     assert!(decode_futures_message(r#"{"feed":"trade","product_id":"PI_XBTUSD"}"#, 0).is_err());
+}
+
+#[test]
+fn spot_status_updates_are_control_messages() {
+    let update = decode_spot_v2_message(r#"{"channel":"status","type":"update","data":[{"system":"online"}]}"#).unwrap();
+    assert!(matches!(update, SpotUpdate::Unknown(_)));
 }
 
 #[test]

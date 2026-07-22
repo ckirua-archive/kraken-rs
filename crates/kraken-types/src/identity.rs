@@ -68,8 +68,8 @@ pub enum QuoteCurrency { Eur, Usd, Usdt, Other }
 impl QuoteCurrency {
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_uppercase().as_str() {
-            "EUR" => Some(Self::Eur),
-            "USD" => Some(Self::Usd),
+            "EUR" | "ZEUR" => Some(Self::Eur),
+            "USD" | "ZUSD" => Some(Self::Usd),
             "USDT" => Some(Self::Usdt),
             "" => None,
             _ => Some(Self::Other),

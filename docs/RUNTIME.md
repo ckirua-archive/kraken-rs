@@ -178,6 +178,29 @@ flushes the journal, and waits for enabled ClickHouse batches before returning.
 Treat a shutdown error as a delivery failure and investigate it before
 restarting or deleting the journal.
 
+### Instrument metadata snapshot
+
+Instrument metadata is durably stored only for a ClickHouse-enabled live
+startup: the initial runtime-filtered registry is projected as one row per
+symbol into `kraken_eu.instruments`. The table uses
+`ReplacingMergeTree(observed_at_ms)`, is keyed by `(symbol_id, symbol)`, and
+contains `market_kind`, `symbol`, `instrument_type`, `category`, `base`,
+`quote`, `wsname`, `tradeable`, `is_expired`, `online`, `observed_at_ms`, and
+`metadata_json`.
+
+The startup write is fail-closed: if metadata persistence fails, startup
+returns an error instead of proceeding without a durably stored registry
+snapshot. If `KRAKEN_CLICKHOUSE_ENABLED=false`, no instruments insert occurs;
+the registry is not represented as a ClickHouse metadata snapshot. The
+`feed_events` table remains event storage and is separate from
+`kraken_eu.instruments`.
+
+This implementation writes one initial registry snapshot per live startup. It
+does not yet provide periodic metadata refreshes or historical registry
+snapshot/diff storage; those are distinct future capabilities. The accelerated
+production installation and short soak validate the deployed path, not
+long-term ClickHouse durability or failure-recovery behavior.
+
 The repository also contains the implemented monitoring and service artifacts:
 [`../deploy/prometheus-kraken-feed.yml`](../deploy/prometheus-kraken-feed.yml),
 [`../deploy/kraken-feed-alerts.yml`](../deploy/kraken-feed-alerts.yml), and the

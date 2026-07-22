@@ -67,6 +67,12 @@ mod tests {
     }
 
     #[test]
+    fn kraken_prefixed_quotes_are_supported() {
+        assert_eq!(QuoteCurrency::parse("ZEUR"), Some(QuoteCurrency::Eur));
+        assert_eq!(QuoteCurrency::parse("ZUSD"), Some(QuoteCurrency::Usd));
+    }
+
+    #[test]
     fn registry_ids_and_snapshot_are_stable() {
         let entries = vec![MetadataSymbol::future("PF_ETHUSD", "flexible_futures"), MetadataSymbol::future("PF_XBTUSD", "flexible_futures")];
         let a = SymbolRegistry::from_metadata(entries.clone()).unwrap();
