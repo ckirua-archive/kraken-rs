@@ -342,6 +342,16 @@ async fn run_worker(
             }
         }
         let result = persist_batch(&journal_path, &batch, clickhouse.as_ref()).await;
+        let result = match result {
+            Err(PersistenceError::Transport(error)) => {
+                eprintln!(
+                    "ClickHouse batch failed after journal commit: {error} (records={})",
+                    batch.len()
+                );
+                Ok(())
+            }
+            other => other,
+        };
         if let Some((shutdown, reply)) = control {
             let _ = reply.send(result.as_ref().map(|_| ()).map_err(clone_error));
             if shutdown {
@@ -479,7 +489,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transport_failure_is_retried_and_reported() {
+    async fn transport_failure_is_retried_without_losing_journal_records() {
         let path = temp_path("failure");
         let transport = Arc::new(FailingTransport { calls: AtomicUsize::new(0), fail: 3 });
         let config = PersistenceConfig::new(&path)
@@ -487,9 +497,11 @@ mod tests {
             .with_clickhouse_retries(2);
         let sink = FanoutSink::start(config, Some(transport.clone())).unwrap();
         sink.submit(event(1)).await.unwrap();
-        assert!(matches!(sink.flush().await, Err(PersistenceError::Transport(_))));
+        sink.flush().await.unwrap();
         assert_eq!(transport.calls.load(Ordering::SeqCst), 3);
-        let _ = sink.shutdown().await;
+        let records: Vec<JournalRecord> = read_records_from_path_async(&path).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(sink.shutdown().await.is_ok());
         let _ = tokio::fs::remove_file(path).await;
     }
 

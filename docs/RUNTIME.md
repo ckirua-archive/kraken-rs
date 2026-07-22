@@ -170,13 +170,27 @@ The persistence worker writes the journal before attempting the HTTP fanout.
 Failed HTTP batches are retried (two retries by default); bounded request
 timeouts and response/error bodies make failures actionable without allowing
 unbounded memory use. If retries are exhausted, the journal remains the
-durable source and `flush`/shutdown reports the ClickHouse error.
+durable source, the failure is logged, and ingestion continues. Automatic
+replay of those journal records into ClickHouse is not yet implemented.
 
 During an orderly shutdown, ingestion is stopped first and the persistence
 worker is shut down last. `FanoutSink::shutdown` drains pending records,
 flushes the journal, and waits for enabled ClickHouse batches before returning.
-Treat a shutdown error as a delivery failure and investigate it before
-restarting or deleting the journal.
+Journal I/O failures remain fatal; ClickHouse transport failures are logged
+after the journal commit and do not terminate the feed.
+
+Run the operational reconciliation tool with credentials supplied out of band:
+
+```sh
+set -a; . /etc/kraken-feed/kraken-feed.env; set +a
+python3 scripts/reconcile-persistence.py \
+  /var/lib/kraken-feed/journal/events.journal
+```
+
+It compares journal count, minimum/maximum sequence, event-kind counts, and
+per-symbol counts with `kraken_eu.feed_events`. A mismatch is expected while
+ClickHouse has outage-period batches that have not been replayed, or when
+comparing across process restarts because the current feed sequence resets.
 
 ### Instrument metadata snapshot
 

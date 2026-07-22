@@ -28,7 +28,7 @@ safe configuration-reporting path.
 | Normalize + MessagePack TCP + health/readiness/metrics | done (implemented; live guarded) |
 | Journal-first persistence fanout | done (implemented) |
 | Optional ClickHouse HTTP transport (`kraken_eu`) | done (implemented; direct schema/DB, live feed-managed HTTP smoke, and accelerated production installation validated; long-term durability untested) |
-| Deterministic offline fault coverage | done (implemented; included in 32 workspace tests) |
+| Deterministic offline fault coverage | done (implemented; included in 36 workspace tests) |
 | Prometheus / systemd / env / runtime artifacts | done (repository artifacts; production installation evidence recorded below) |
  
 ## Live validation evidence
@@ -120,6 +120,30 @@ long-term production soak or durability qualification. Longer operational
 soak, failure-recovery, and durability evidence remain outstanding. No
 legal/account eligibility or private-trading claim is made.
 
+### Failure-recovery and continuity drills
+
+On 2026-07-22, recovery drills exercised:
+
+- Futures and Spot reconnect behavior through deterministic reconnect tests.
+- Malformed TCP frames and abrupt TCP client disconnects; the production
+  service stayed active and ready.
+- Feed restart with the existing journal; journal bytes increased from
+  `48,478,976` to `49,146,843`.
+- ClickHouse restart; the feed remained active and ready.
+- ClickHouse HTTP outage; the feed remained active and ready, journal bytes
+  increased from `58,009,485` to `58,642,629`, and explicit
+  `ClickHouse batch failed after journal commit` errors were logged.
+- A restricted journal path in an isolated process; journal I/O failure was
+  returned without affecting the production service.
+
+`scripts/reconcile-persistence.py` compares journal count, sequence bounds,
+event counts, and symbol counts with `kraken_eu.feed_events`. The current
+production reconciliation reports a mismatch after outages: journal-first
+records remain durable, while failed ClickHouse batches are not replayed
+automatically. ClickHouse also contains an older validation row and feed
+sequence numbers reset on process restart. Automatic journal replay and a
+stable cross-restart event identity remain follow-up work.
+
 ## Recommended v1 universe (revised)
 
 - **Futures first**, via `GET …/derivatives/api/v3/instruments`, filter by `type`:
@@ -188,7 +212,7 @@ and failure-recovery qualification remain outstanding.
 6. `feat/persist` — landed (journal-first fanout and optional ClickHouse transport)
 7. `feat/deploy-docs` — landed (Prometheus/systemd artifacts)
 
-Observed implementation gates: `cargo test --workspace` — 32 passed;
+Observed implementation gates: `cargo test --workspace` — 36 passed;
 `cargo check --workspace` — OK.
 
 ## Non-goals
