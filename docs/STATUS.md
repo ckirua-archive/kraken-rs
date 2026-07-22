@@ -28,7 +28,9 @@ safe configuration-reporting path.
 | Normalize + MessagePack TCP + health/readiness/metrics | done (implemented; live guarded) |
 | Journal-first persistence fanout | done (implemented) |
 | Optional ClickHouse HTTP transport (`kraken_eu`) | done (implemented; direct schema/DB, live feed-managed HTTP smoke, and accelerated production installation validated; long-term durability untested) |
-| Deterministic offline fault coverage | done (implemented; included in 36 workspace tests) |
+| Automatic bounded journal replay + stable new event identity | done (implemented; historical reset-sequence collisions remain) |
+| Legacy `feed_events` migration helper | done (non-destructive by default; operator-confirmed swap required) |
+| Deterministic offline fault coverage | done (implemented; included in 41 workspace tests) |
 | Prometheus / systemd / env / runtime artifacts | done (repository artifacts; production installation evidence recorded below) |
  
 ## Live validation evidence
@@ -137,12 +139,16 @@ On 2026-07-22, recovery drills exercised:
   returned without affecting the production service.
 
 `scripts/reconcile-persistence.py` compares journal count, sequence bounds,
-event counts, and symbol counts with `kraken_eu.feed_events`. The current
-production reconciliation reports a mismatch after outages: journal-first
-records remain durable, while failed ClickHouse batches are not replayed
-automatically. ClickHouse also contains an older validation row and feed
-sequence numbers reset on process restart. Automatic journal replay and a
-stable cross-restart event identity remain follow-up work.
+event counts, and symbol counts with `kraken_eu.feed_events`; the
+ClickHouse counts and groupings use `SELECT ... FINAL` so ReplacingMergeTree
+deduplication is reflected before background merges. Its output also reports
+raw duplicate sequence values as a migration diagnostic. The current
+production reconciliation can still report a mismatch after outages because
+outage-period journal batches may be unmatched until startup replay completes.
+Historical sequence resets and duplicate sequence values remain identity
+collisions; replay does not repair or invent identities for those old rows.
+ClickHouse also contains an older validation row, so the evidence above is
+not a clean one-to-one journal/table comparison.
 
 ## Recommended v1 universe (revised)
 
@@ -175,9 +181,34 @@ same records as an HTTP Basic Auth JSONEachRow request. Failed requests are
 retried twice by default, with bounded timeout and response/error bodies. On
 orderly shutdown, ingestion stops before `FanoutSink::shutdown` drains queued
 records and flushes the journal and enabled ClickHouse sink; shutdown errors
-must be treated as delivery failures. These runtime semantics are implemented;
-the live feed-managed HTTP smoke and accelerated production installation are
+must be treated as delivery failures. At startup with ClickHouse enabled, the
+worker replays the existing journal in bounded batches before live ingestion.
+Replay is at-least-once and failed batches remain durable for a later startup.
+New sequence allocation continues above the journal maximum, making new
+`journal-seq-<sequence>` event identities stable across restarts. Historical
+reset/duplicate sequences can still collide and are not repaired by replay.
+The live feed-managed HTTP smoke and accelerated production installation are
 validated, while long-term durability remains untested.
+
+For an existing legacy `MergeTree` `feed_events` table, inspect the
+non-destructive migration plan first:
+
+```sh
+python3 scripts/migrate-feed-events.py --database kraken_eu
+```
+
+The default is a dry-run. Review row counts and historical collision warnings,
+then run `--apply --swap` during a maintenance window:
+
+```sh
+python3 scripts/migrate-feed-events.py \
+  --database kraken_eu --apply --swap
+```
+
+The helper preserves source rows, verifies the replacement copy, and retains
+the old table under a timestamped backup name only when `--swap` is explicit.
+It never drops the existing table automatically. Reconcile before retiring
+the backup; migration does not repair historical reset sequences.
 
 ### Instrument metadata persistence
 
@@ -212,7 +243,7 @@ and failure-recovery qualification remain outstanding.
 6. `feat/persist` — landed (journal-first fanout and optional ClickHouse transport)
 7. `feat/deploy-docs` — landed (Prometheus/systemd artifacts)
 
-Observed implementation gates: `cargo test --workspace` — 36 passed;
+Observed implementation gates: `cargo test --workspace` — 41 passed;
 `cargo check --workspace` — OK.
 
 ## Non-goals

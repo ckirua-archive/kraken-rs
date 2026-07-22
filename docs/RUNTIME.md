@@ -170,8 +170,16 @@ The persistence worker writes the journal before attempting the HTTP fanout.
 Failed HTTP batches are retried (two retries by default); bounded request
 timeouts and response/error bodies make failures actionable without allowing
 unbounded memory use. If retries are exhausted, the journal remains the
-durable source, the failure is logged, and ingestion continues. Automatic
-replay of those journal records into ClickHouse is not yet implemented.
+durable source, the failure is logged, and ingestion continues.
+
+On startup with ClickHouse enabled, the worker replays the existing journal in
+bounded batches before live ingestion. Replay is at-least-once: a failed batch
+is logged with its journal offset and remains durable for a later startup, while
+live journal-first ingestion continues. The worker allocates new sequence
+values above the journal's maximum sequence, so new `event_id` values remain
+stable across feed restarts. Journals written before this monotonic allocation
+was introduced can still contain reset sequences; their derived
+`journal-seq-<sequence>` identities collide and are not repaired by replay.
 
 During an orderly shutdown, ingestion is stopped first and the persistence
 worker is shut down last. `FanoutSink::shutdown` drains pending records,
@@ -187,10 +195,35 @@ python3 scripts/reconcile-persistence.py \
   /var/lib/kraken-feed/journal/events.journal
 ```
 
-It compares journal count, minimum/maximum sequence, event-kind counts, and
-per-symbol counts with `kraken_eu.feed_events`. A mismatch is expected while
-ClickHouse has outage-period batches that have not been replayed, or when
-comparing across process restarts because the current feed sequence resets.
+Its `feed_events` count and event/symbol groupings use `SELECT ... FINAL`, so
+they report ReplacingMergeTree deduplication even before background merges.
+The output also reports raw sequence collisions as a migration diagnostic.
+Historical reset/duplicate sequences remain collisions; `FINAL` cannot infer
+which distinct historical records should share an identity. A mismatch can
+therefore reflect outage-period batches that have not yet been replayed,
+historical sequence collisions, or rows from an older validation/install.
+
+Existing installations whose `kraken_eu.feed_events` table is a legacy
+`MergeTree` must be migrated before relying on event-id deduplication. With
+credentials supplied by the environment file above, inspect the plan first:
+
+```sh
+python3 scripts/migrate-feed-events.py --database kraken_eu
+```
+
+The default is a dry-run. Review its row-count and historical collision
+warnings, then run `--apply --swap` during a maintenance window:
+
+```sh
+python3 scripts/migrate-feed-events.py \
+  --database kraken_eu --apply --swap
+```
+
+The helper creates a replacement `ReplacingMergeTree` table, preserves the
+existing rows, verifies the copy, and renames the old table to a retained
+timestamped backup only when `--swap` is explicitly supplied. It never drops
+the existing table automatically. Keep that backup until reconciliation is
+complete; migration does not repair historical reset sequences.
 
 ### Instrument metadata snapshot
 

@@ -237,6 +237,39 @@ pub fn read_records_from_path<T: DeserializeOwned>(
     read_records(file)
 }
 
+/// Returns the next journal sequence after scanning all records in `path`.
+///
+/// A journal that does not exist yet, or exists but is empty, starts at
+/// sequence zero. Existing records are decoded with the same framed reader
+/// used by the other journal APIs, so malformed frames retain their usual
+/// [`FrameReadError`] behavior.
+pub fn next_sequence_from_path(path: impl AsRef<Path>) -> Result<u64, FrameReadError> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(FrameReadError::Io(error)),
+    };
+    let mut reader = FrameReader::new(file);
+    let mut maximum = None;
+    while let Some(frame) = reader.next_frame()? {
+        let record: JournalRecord =
+            rmp_serde::from_slice(&frame).map_err(FrameReadError::Decode)?;
+        maximum = Some(maximum.map_or(record.sequence, |value: u64| {
+            value.max(record.sequence)
+        }));
+    }
+    maximum
+        .map(|sequence| {
+            sequence.checked_add(1).ok_or_else(|| {
+                FrameReadError::Io(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "journal sequence overflow",
+                ))
+            })
+        })
+        .unwrap_or(Ok(0))
+}
+
 pub async fn append_record(
     path: impl AsRef<Path>,
     record: &JournalRecord,
@@ -292,6 +325,47 @@ mod tests {
         );
         assert_eq!(decode_record(&bytes).expect("decode"), record(7));
         assert_eq!(read_records::<_, JournalRecord>(bytes.as_slice()).unwrap(), vec![record(7)]);
+    }
+
+    fn test_path() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "kraken-journal-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn next_sequence_for_missing_and_empty_journals_is_zero() {
+        let path = test_path();
+        assert_eq!(next_sequence_from_path(&path).unwrap(), 0);
+        std::fs::File::create(&path).unwrap();
+        assert_eq!(next_sequence_from_path(&path).unwrap(), 0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn next_sequence_uses_maximum_existing_sequence() {
+        let path = test_path();
+        append_records(&path, &[record(4), record(9), record(7)])
+            .await
+            .unwrap();
+        assert_eq!(next_sequence_from_path(&path).unwrap(), 10);
+        tokio::fs::remove_file(path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn next_sequence_continues_after_restart() {
+        let path = test_path();
+        append_records(&path, &[record(0), record(1)]).await.unwrap();
+        let next_after_restart = next_sequence_from_path(&path).unwrap();
+        assert_eq!(next_after_restart, 2);
+        append_record(&path, &record(next_after_restart)).await.unwrap();
+        assert_eq!(next_sequence_from_path(&path).unwrap(), 3);
+        tokio::fs::remove_file(path).await.unwrap();
     }
 
     #[test]

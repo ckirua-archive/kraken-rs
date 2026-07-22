@@ -8,9 +8,10 @@
 //! [`FanoutSink::submit`].
 
 use kraken_clickhouse::{encode_json_each_rows, ClickHouseConfig, ClickHouseError};
-use kraken_journal::{JournalError, JournalRecord};
+use kraken_journal::{FrameReadError, FrameReader, JournalError, JournalRecord};
 use kraken_types::FeedEvent;
 use std::future::Future;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -169,6 +170,8 @@ impl PersistenceConfig {
 pub enum PersistenceError {
     #[error("journal persistence failed: {0}")]
     Journal(#[from] JournalError),
+    #[error("journal replay read failed: {0}")]
+    JournalRead(#[from] FrameReadError),
     #[error("ClickHouse projection failed: {0}")]
     ClickHouse(#[from] ClickHouseError),
     #[error("ClickHouse transport failed: {0}")]
@@ -199,8 +202,13 @@ pub struct FanoutSink {
 }
 
 impl FanoutSink {
-    /// Start a worker. No files are opened and no network request is made by
-    /// this constructor; I/O starts only after an event is submitted.
+    /// Start a worker with its sequence continuing after the highest sequence
+    /// already present in the journal. Existing records are replayed to
+    /// ClickHouse in bounded batches when both ClickHouse settings and a
+    /// transport are supplied.
+    /// Journals written before monotonic allocation was introduced can retain
+    /// reset or duplicate historical sequences; only newer records are
+    /// globally unique for ClickHouse event identity.
     pub fn start<T>(
         config: PersistenceConfig,
         transport: Option<Arc<T>>,
@@ -211,6 +219,8 @@ impl FanoutSink {
         if config.journal_path.as_os_str().is_empty() {
             return Err(PersistenceError::InvalidPath);
         }
+        let next_sequence = kraken_journal::next_sequence_from_path(&config.journal_path)
+            .map_err(PersistenceError::JournalRead)?;
         let (tx, rx) = mpsc::channel(config.queue_capacity.max(1));
         let clickhouse = config.clickhouse.map(|cfg| {
             let transport = transport
@@ -226,7 +236,7 @@ impl FanoutSink {
         ));
         Ok(Self {
             tx,
-            next_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            next_sequence: Arc::new(std::sync::atomic::AtomicU64::new(next_sequence)),
             worker: Arc::new(Mutex::new(Some(worker))),
         })
     }
@@ -313,14 +323,35 @@ async fn run_worker(
     batch_size: usize,
     clickhouse: Option<(ClickHouseConfig, Option<Arc<dyn JsonEachRowTransport>>, usize)>,
 ) -> Result<(), PersistenceError> {
+    let mut replay_task = match clickhouse.as_ref() {
+        Some((config, Some(transport), retries)) => {
+            let config = config.clone();
+            let transport = Arc::clone(transport);
+            let journal_path = journal_path.clone();
+            let retries = *retries;
+            Some(tokio::spawn(async move {
+                if let Err(error) =
+                    replay_journal(&journal_path, batch_size, &config, &transport, retries).await
+                {
+                    eprintln!(
+                        "ClickHouse journal replay failed in background; \
+                         live ingestion continues: {error}"
+                    );
+                }
+            }))
+        }
+        _ => None,
+    };
     while let Some(command) = rx.recv().await {
         let first = match command {
             Command::Record(record) => record,
             Command::Flush(reply) => {
+                wait_for_replay(&mut replay_task).await;
                 let _ = reply.send(Ok(()));
                 continue;
             }
             Command::Shutdown(reply) => {
+                abort_replay(&mut replay_task).await;
                 let _ = reply.send(Ok(()));
                 return Ok(());
             }
@@ -355,12 +386,90 @@ async fn run_worker(
         if let Some((shutdown, reply)) = control {
             let _ = reply.send(result.as_ref().map(|_| ()).map_err(clone_error));
             if shutdown {
+                abort_replay(&mut replay_task).await;
                 return result;
             }
         }
-        result?;
+        if let Err(error) = result {
+            abort_replay(&mut replay_task).await;
+            return Err(error);
+        }
     }
+    abort_replay(&mut replay_task).await;
     Ok(())
+}
+
+async fn wait_for_replay(replay_task: &mut Option<JoinHandle<()>>) {
+    let Some(task) = replay_task.take() else {
+        return;
+    };
+    if let Err(error) = task.await {
+        eprintln!("ClickHouse journal replay task failed: {error}");
+    }
+}
+
+async fn abort_replay(replay_task: &mut Option<JoinHandle<()>>) {
+    let Some(task) = replay_task.take() else {
+        return;
+    };
+    task.abort();
+    if let Err(error) = task.await {
+        if !error.is_cancelled() {
+            eprintln!("ClickHouse journal replay task failed during shutdown: {error}");
+        }
+    }
+}
+
+/// Replay only reads the durable journal. Each bounded batch is sent at least
+/// once; transport outages are logged and skipped so live journal-first
+/// ingestion can continue. ClickHouse deduplicates retries by event_id.
+async fn replay_journal(
+    path: &Path,
+    batch_size: usize,
+    config: &ClickHouseConfig,
+    transport: &Arc<dyn JsonEachRowTransport>,
+    retries: usize,
+) -> Result<(), PersistenceError> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(FrameReadError::Io(error).into()),
+    };
+    let mut reader = FrameReader::new(file);
+    let mut replayed = 0usize;
+    loop {
+        tokio::task::yield_now().await;
+        let batch = read_replay_batch(&mut reader, batch_size)?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let body = encode_json_each_rows(&batch)?;
+        if let Err(PersistenceError::Transport(error)) =
+            send_clickhouse_batch(config, transport, body, retries).await
+        {
+            eprintln!(
+                "ClickHouse journal replay batch failed after retries: {error} \
+                 (records={}, offset={replayed}); records remain durable for a later replay",
+                batch.len()
+            );
+        }
+        replayed = replayed.saturating_add(batch.len());
+    }
+}
+
+
+fn read_replay_batch(
+    reader: &mut FrameReader<std::fs::File>,
+    batch_size: usize,
+) -> Result<Vec<JournalRecord>, PersistenceError> {
+    let mut batch = Vec::with_capacity(batch_size);
+    while batch.len() < batch_size {
+        let Some(frame) = reader.next_frame()? else {
+            break;
+        };
+        batch.push(rmp_serde::from_slice(&frame).map_err(FrameReadError::Decode)?);
+    }
+    Ok(batch)
 }
 
 async fn persist_batch(
@@ -373,6 +482,15 @@ async fn persist_batch(
         return Ok(());
     };
     let body = encode_json_each_rows(records)?;
+    send_clickhouse_batch(config, transport, body, *retries).await
+}
+
+async fn send_clickhouse_batch(
+    config: &ClickHouseConfig,
+    transport: &Arc<dyn JsonEachRowTransport>,
+    body: String,
+    retries: usize,
+) -> Result<(), PersistenceError> {
     let attempts = retries.saturating_add(1);
     let mut last_error = None;
     for _ in 0..attempts {
@@ -381,12 +499,15 @@ async fn persist_batch(
             Err(error) => last_error = Some(error),
         }
     }
-    Err(PersistenceError::Transport(last_error.unwrap_or_else(|| "unknown transport failure".to_owned())))
+    Err(PersistenceError::Transport(
+        last_error.unwrap_or_else(|| "unknown transport failure".to_owned()),
+    ))
 }
 
 fn clone_error(error: &PersistenceError) -> PersistenceError {
     match error {
         PersistenceError::Journal(error) => PersistenceError::Worker(error.to_string()),
+        PersistenceError::JournalRead(error) => PersistenceError::Worker(error.to_string()),
         PersistenceError::ClickHouse(error) => PersistenceError::Worker(error.to_string()),
         PersistenceError::Transport(error) => PersistenceError::Transport(error.clone()),
         PersistenceError::QueueFull => PersistenceError::QueueFull,
@@ -465,6 +586,27 @@ mod tests {
         }
     }
 
+    struct RecordingTransport {
+        calls: AtomicUsize,
+        bodies: std::sync::Mutex<Vec<String>>,
+        fail: usize,
+    }
+
+    impl JsonEachRowTransport for RecordingTransport {
+        fn send_batch(&self, _endpoint: String, body: String) -> TransportFuture {
+            self.bodies.lock().unwrap().push(body);
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let fail = self.fail;
+            Box::pin(async move {
+                if call < fail {
+                    Err(format!("offline-{call}"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
     #[tokio::test]
     async fn fanout_roundtrip_and_disabled_clickhouse() {
         let path = temp_path("roundtrip");
@@ -506,8 +648,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sequence_continues_after_existing_journal_records() {
+        let path = temp_path("sequence-continuation");
+        kraken_journal::append_records(
+            &path,
+            &[JournalRecord::new(41, event(41)), JournalRecord::new(44, event(44))],
+        )
+        .await
+        .unwrap();
+        let sink = FanoutSink::start_journal(PersistenceConfig::new(&path)).unwrap();
+        assert_eq!(sink.submit(event(45)).await.unwrap(), 45);
+        sink.flush().await.unwrap();
+        let records: Vec<JournalRecord> = read_records_from_path_async(&path).await.unwrap();
+        assert_eq!(
+            records.iter().map(|record| record.sequence).collect::<Vec<_>>(),
+            vec![41, 44, 45]
+        );
+        sink.shutdown().await.unwrap();
+        let _ = tokio::fs::remove_file(path).await;
+    }
+
+    #[tokio::test]
+    async fn replay_is_batched_and_transport_failure_is_nonfatal() {
+        let path = temp_path("replay");
+        let initial: Vec<_> = (0..5)
+            .map(|sequence| JournalRecord::new(sequence, event(sequence)))
+            .collect();
+        kraken_journal::append_records(&path, &initial).await.unwrap();
+        let transport = Arc::new(RecordingTransport {
+            calls: AtomicUsize::new(0),
+            bodies: std::sync::Mutex::new(Vec::new()),
+            fail: 1,
+        });
+        let config = PersistenceConfig::new(&path)
+            .with_batch_size(2)
+            .with_clickhouse(ClickHouseConfig::kraken_eu("http://offline"))
+            .with_clickhouse_retries(0);
+        let sink = FanoutSink::start(config, Some(transport.clone())).unwrap();
+        sink.flush().await.unwrap();
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 3);
+        let batches = transport.bodies.lock().unwrap();
+        assert_eq!(
+            batches
+                .iter()
+                .map(|body| body.lines().count())
+                .collect::<Vec<_>>(),
+            [2, 2, 1]
+        );
+        drop(batches);
+        assert_eq!(
+            read_records_from_path_async::<JournalRecord>(&path)
+                .await
+                .unwrap()
+                .len(),
+            5
+        );
+        assert_eq!(sink.submit(event(5)).await.unwrap(), 5);
+        sink.flush().await.unwrap();
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            read_records_from_path_async::<JournalRecord>(&path)
+                .await
+                .unwrap()
+                .len(),
+            6
+        );
+        sink.shutdown().await.unwrap();
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    #[tokio::test]
     async fn reqwest_transport_posts_basic_auth_and_json_each_row() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();

@@ -75,6 +75,12 @@ pub struct ProjectionRow {
 #[derive(Debug, Serialize)]
 struct FeedEventRow<'a> {
     sequence: u64,
+    /// Stable identity for this journal record: `journal-seq-<sequence>`.
+    ///
+    /// ClickHouse uses this as the `ReplacingMergeTree` key, so retrying a
+    /// journal batch is at-least-once safe once background merges complete.
+    /// Journal sequences that predate monotonic allocation may still collide.
+    event_id: String,
     timestamp_ms: u64,
     /// ISO-8601 UTC is accepted by ClickHouse DateTime64 JSONEachRow input.
     timestamp: String,
@@ -180,6 +186,7 @@ pub fn project_event(record: &JournalRecord) -> Result<ProjectionRow, ClickHouse
     let payload = serde_json::to_string(event)?;
     let row = FeedEventRow {
         sequence: record.sequence,
+        event_id: event_id(record.sequence),
         timestamp_ms: event.timestamp_ms(),
         timestamp: timestamp_rfc3339(event.timestamp_ms()),
         symbol: event.symbol(),
@@ -204,6 +211,15 @@ pub fn encode_json_each_rows(records: &[JournalRecord]) -> Result<String, ClickH
         output.push_str(&encode_json_each_row(record)?);
     }
     Ok(output)
+}
+
+/// Build the durable identity used by the `feed_events` projection.
+///
+/// The `journal-seq-` prefix makes the source explicit while the decimal
+/// sequence preserves a deterministic, lossless representation of the journal
+/// position.
+fn event_id(sequence: u64) -> String {
+    format!("journal-seq-{sequence}")
 }
 
 fn quote_identifier(value: &str) -> String {
@@ -276,6 +292,7 @@ mod tests {
         assert!(line.ends_with('\n'));
         let value: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["sequence"], 42);
+        assert_eq!(value["event_id"], "journal-seq-42");
         assert_eq!(value["event"], "trade");
         assert_eq!(value["symbol"], "PF_XBTUSD\"\\\n");
         assert_eq!(value["timestamp"], "2023-11-14T22:13:20.123Z");
@@ -351,15 +368,23 @@ mod tests {
     }
 
     #[test]
-    fn schema_has_kraken_database_and_stable_order() {
+    fn schema_uses_event_id_replacing_key_and_preserves_migration_path() {
         let schema = include_str!("../schema.sql");
         assert!(schema.contains("CREATE DATABASE IF NOT EXISTS `kraken_eu`"));
         assert!(schema.contains("timestamp DateTime64(3, 'UTC')"));
         assert!(schema.contains("symbol LowCardinality(String)"));
         assert!(schema.contains("event LowCardinality(String)"));
+        assert!(schema.contains("sequence UInt64"));
+        assert!(schema.contains("timestamp_ms UInt64"));
+        assert!(schema.contains("payload String"));
+        assert!(schema.contains("event_id String DEFAULT concat('journal-seq-', toString(sequence))"));
+        assert!(schema.contains("ENGINE = ReplacingMergeTree()"));
+        assert!(schema.contains("ORDER BY (event_id)"));
+        assert!(schema.contains("ADD COLUMN IF NOT EXISTS event_id String"));
+        assert!(schema.contains("Existing installations created with the previous schema remain MergeTree"));
+        assert!(schema.contains("Historical rows with"));
         assert!(schema.contains("CREATE TABLE IF NOT EXISTS `kraken_eu`.`instruments`"));
         assert!(schema.contains("ENGINE = ReplacingMergeTree(observed_at_ms)"));
         assert!(schema.contains("ORDER BY (symbol_id, symbol)"));
-        assert!(schema.contains("ORDER BY (symbol, timestamp, sequence)"));
     }
 }

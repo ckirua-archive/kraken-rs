@@ -44,20 +44,40 @@ def clickhouse_query(sql: str) -> str:
         return response.read().decode()
 
 
+def _rows(rows: str) -> list[dict]:
+    return [json.loads(line) for line in rows.splitlines() if line.strip()]
+
+
 def clickhouse_summary() -> dict:
+    # FINAL is required for correctness while ReplacingMergeTree background
+    # merges are pending. It is harmless on legacy MergeTree installations.
     rows = clickhouse_query(
         "SELECT count() AS count, min(sequence) AS min_sequence, "
-        "max(sequence) AS max_sequence FROM feed_events"
+        "max(sequence) AS max_sequence FROM feed_events FINAL "
+        "WHERE event_id LIKE 'journal-seq-%' AND event != 'live_validation'"
     )
-    totals = json.loads(rows)
+    totals = _rows(rows)[0]
     grouped = clickhouse_query(
-        "SELECT event, count() AS count FROM feed_events GROUP BY event ORDER BY event"
+        "SELECT event, count() AS count FROM feed_events FINAL "
+        "WHERE event_id LIKE 'journal-seq-%' AND event != 'live_validation' "
+        "GROUP BY event ORDER BY event"
     )
-    event_counts = {row["event"]: int(row["count"]) for row in map(json.loads, grouped.splitlines())}
+    event_counts = {row["event"]: int(row["count"]) for row in _rows(grouped)}
     grouped = clickhouse_query(
-        "SELECT symbol, count() AS count FROM feed_events GROUP BY symbol ORDER BY symbol"
+        "SELECT symbol, count() AS count FROM feed_events FINAL "
+        "WHERE event_id LIKE 'journal-seq-%' AND event != 'live_validation' "
+        "GROUP BY symbol ORDER BY symbol"
     )
-    symbol_counts = {row["symbol"]: int(row["count"]) for row in map(json.loads, grouped.splitlines())}
+    symbol_counts = {row["symbol"]: int(row["count"]) for row in _rows(grouped)}
+    # This is deliberately a raw-table diagnostic: FINAL would hide the
+    # duplicate sequence values that must be called out during migration.
+    collisions = clickhouse_query(
+        "SELECT sequence, count() AS count FROM feed_events "
+        "GROUP BY sequence HAVING count() > 1 ORDER BY sequence"
+    )
+    sequence_collisions = {
+        str(row["sequence"]): int(row["count"]) for row in _rows(collisions)
+    }
     total = totals
     return {
         "count": int(total["count"]),
@@ -65,6 +85,12 @@ def clickhouse_summary() -> dict:
         "max_sequence": int(total["max_sequence"]) if total["max_sequence"] is not None else None,
         "event_counts": event_counts,
         "symbol_counts": symbol_counts,
+        "raw_sequence_collisions": sequence_collisions,
+        "deduplication": "feed_events counts/groupings use FINAL",
+        "historical_sequence_collisions": (
+            "Historical reset/duplicate sequence identities may remain; "
+            "raw collisions are reported separately."
+        ),
     }
 
 
