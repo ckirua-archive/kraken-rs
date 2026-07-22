@@ -146,17 +146,23 @@ pub async fn run_live(config: FeedConfig, registry: SymbolRegistry) -> Result<()
         }
     };
     let _ = shutdown_tx.send(true);
-    ws_task.abort();
-    feed_task.abort();
-    health_task.abort();
-    if let Some(task) = spot_task.as_mut() {
-        task.abort();
+    if !ws_task.is_finished() {
+        ws_task.abort();
+        let _ = ws_task.await;
     }
-    let _ = ws_task.await;
-    let _ = feed_task.await;
-    let _ = health_task.await;
+    if !feed_task.is_finished() {
+        feed_task.abort();
+        let _ = feed_task.await;
+    }
+    if !health_task.is_finished() {
+        health_task.abort();
+        let _ = health_task.await;
+    }
     if let Some(task) = spot_task {
-        let _ = task.await;
+        if !task.is_finished() {
+            task.abort();
+            let _ = task.await;
+        }
     }
     if let Err(error) = sink.shutdown().await {
         return Err(std::io::Error::other(format!("persistence shutdown failed: {error}")));

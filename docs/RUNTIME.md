@@ -7,8 +7,9 @@ ingestion, bounded ES spot selection with Spot WS v2 orchestration,
 normalization, TCP output, health/readiness endpoints, metrics, journal-first
 persistence fanout, an optional ClickHouse transport, and the fail-closed
 live-mode guard described below. This guide distinguishes implemented code from
-observed live behavior, deterministic offline fault tests, and unexecuted
-production deployment.
+observed live behavior, deterministic offline fault tests, and accelerated
+production installation validation. The accelerated installation is not a
+long-term soak.
 
 ## Live validation evidence
 
@@ -61,17 +62,27 @@ documented `CLICKHOUSE_PORT=9000` endpoint. The schema created `kraken_eu` and
 the ClickHouse installation and schema, not the feed's HTTP transport. The
 feed-managed transport remains disabled by default.
 
-The live observations above are validation evidence, not production evidence.
-Deterministic fault tests are offline-only and are included in the 30 passing
-workspace tests; they cover failure behavior without forcing faults against
-production. The bounded HTTP smoke does not validate a production systemd
-installation or a long-term feed-managed ClickHouse soak; both remain
-untested.
+The live observations above are validation evidence. On 2026-07-22, an
+accelerated production installation built with `cargo build --release
+--workspace`, installed `/opt/kraken-rs/bin/kraken-feed`, installed and enabled
+the `kraken-feed.service` unit, and passed
+`systemd-analyze verify deploy/kraken-feed.service`. The production
+environment was generated from `~/.env` without exposing or recording
+credentials; it used
+ClickHouse HTTP on `8123` with database `kraken_eu`, Futures max `20`, Spot
+enabled/max `50`, and loopback ports `6203`/`6204`.
 
-`systemd-analyze verify deploy/kraken-feed.service` reported only the expected
-failure that the target binary is not installed at
-`/opt/kraken-rs/bin/kraken-feed` in this workspace; this is not evidence of an
-installed or running production unit.
+- systemd reported the service active; `/healthz` returned 200 and `/readyz`
+  returned `ready=true`.
+- `/metrics` reported `events=800` and `unknown=0`; both loopback TCP ports
+  were listening, and the journal was `1,162,372` bytes.
+- ClickHouse contained `7,608` rows in `kraken_eu.feed_events`, with maximum
+  sequence `900000001`. A short pre-restart soak reached events
+  `2370→4918` with `unknown=0`; the feed recovered after restart.
+
+This is accelerated production-installation validation, not a long-term
+production soak. The ClickHouse HTTP smoke and installation evidence do not
+replace that remaining soak.
 
 ## Build and run
 
@@ -129,10 +140,14 @@ unknown symbols, and a spot count above its configured hard cap. Keep logs in
 `journalctl -u kraken-feed`; include the selected futures types, discovery
 counts, spot budget, and readiness transitions without logging credentials.
 
-The append-only local journal is `/var/lib/kraken-feed/journal`. Persistence is
-journal-first: each normalized event is written as a framed record before the
-optional ClickHouse fanout. The ClickHouse sink targets the separate
-`kraken_eu` database and must not share a database with the hip-3 or
+The append-only local journal file is
+`/var/lib/kraken-feed/journal/events.journal`. The service unit's
+`StateDirectory=kraken-feed` creates the base state path before startup; create
+the nested `journal` directory for the service account. `KRAKEN_JOURNAL_PATH`
+must name the journal file, not the parent directory.
+Persistence is journal-first: each normalized event is written as a framed
+record before the optional ClickHouse fanout. The ClickHouse sink targets the
+separate `kraken_eu` database and must not share a database with the hip-3 or
 deribit-btc feeds.
 
 ### Optional ClickHouse HTTP sink
@@ -166,21 +181,25 @@ restarting or deleting the journal.
 The repository also contains the implemented monitoring and service artifacts:
 [`../deploy/prometheus-kraken-feed.yml`](../deploy/prometheus-kraken-feed.yml),
 [`../deploy/kraken-feed-alerts.yml`](../deploy/kraken-feed-alerts.yml), and the
-systemd unit described below. These are deployment artifacts, not evidence of
-an installed production service. `systemd-analyze verify
-deploy/kraken-feed.service` reported only the expected failure that the target
-binary is not installed at `/opt/kraken-rs/bin/kraken-feed` in this workspace.
-
-## Deployment
+systemd unit described below. These are deployment artifacts; the accelerated
+installation validation above covers the installed unit and binary separately.
 
 The unit in [`../deploy/kraken-feed.service`](../deploy/kraken-feed.service)
-expects a root-owned environment file and an installed binary:
+expects a root-owned environment file and an installed binary. Review the
+environment file before enabling it and keep
+`KRAKEN_JOURNAL_PATH=/var/lib/kraken-feed/journal/events.journal`: the unit
+expects a journal **file**, while `StateDirectory=kraken-feed` creates only the
+base state path. Create the nested parent directory before starting the unit.
 
 ```sh
 install -Dm0640 deploy/kraken-feed.env.example \
   /etc/kraken-feed/kraken-feed.env
 # Review the file, create the kraken-feed:kraken-feed service account, and
 # install target/release/kraken-feed as /opt/kraken-rs/bin/kraken-feed.
+install -d -o kraken-feed -g kraken-feed -m 0750 \
+  /var/lib/kraken-feed/journal
+# Keep KRAKEN_FEED_LIVE=false and KRAKEN_CLICKHOUSE_ENABLED=false unless
+# each live mode or ClickHouse change has been explicitly reviewed.
 systemctl daemon-reload
 systemctl enable --now kraken-feed.service
 journalctl -u kraken-feed.service -f
@@ -190,7 +209,8 @@ Keep the service and ClickHouse paths unique to `kraken-feed`/`kraken_eu`.
 The unit binds loopback ports and grants write access only to its journal state.
 The example deliberately contains no passwords, tokens, API keys, or other
 credentials; inject any separately managed sink credential out of band if
-ClickHouse is explicitly enabled and reviewed.
+ClickHouse is explicitly enabled and reviewed. Feed-managed ClickHouse uses
+`CLICKHOUSE_HTTP_PORT` (8123 by default), not the native `CLICKHOUSE_PORT=9000`.
 
 ## Non-goals
 

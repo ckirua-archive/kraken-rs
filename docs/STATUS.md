@@ -11,9 +11,9 @@ discovery and streaming, bounded Spain spot selection with Spot WS v2 live
 orchestration, normalization and listeners, journal-first persistence fanout,
 an optional ClickHouse transport, deterministic offline fault coverage, and
 Prometheus/systemd deployment artifacts. `kraken-feed` remains the binary
-target. This status records implemented repository code and observed
-validation; it does not claim an external production deployment or legal/account
-eligibility.
+target. This status records implemented repository code, observed validation,
+and an accelerated production installation; legal/account eligibility and
+private-trading claims remain out of scope.
 
 Live upstream discovery, WebSocket sessions, and the TCP/health runtime are
 explicitly guarded by `KRAKEN_FEED_LIVE=true`. Non-live execution remains the
@@ -27,9 +27,9 @@ safe configuration-reporting path.
 | Bounded ES spot selection + Spot WS v2 orchestration | done (implemented; live guarded) |
 | Normalize + MessagePack TCP + health/readiness/metrics | done (implemented; live guarded) |
 | Journal-first persistence fanout | done (implemented) |
-| Optional ClickHouse HTTP transport (`kraken_eu`) | done (implemented; direct schema/DB and live feed-managed HTTP smoke validated; production deployment and long-term durability untested) |
-| Deterministic offline fault coverage | done (implemented; included in 30 tests) |
-| Prometheus / systemd / env / runtime artifacts | done (repository artifacts) |
+| Optional ClickHouse HTTP transport (`kraken_eu`) | done (implemented; direct schema/DB, live feed-managed HTTP smoke, and accelerated production installation validated; long-term durability untested) |
+| Deterministic offline fault coverage | done (implemented; included in 32 workspace tests) |
+| Prometheus / systemd / env / runtime artifacts | done (repository artifacts; production installation evidence recorded below) |
  
 ## Live validation evidence
 
@@ -82,19 +82,43 @@ private and were supplied out of band.
   min was `0` and max was `900000001`. The feed rows covered 2 symbols and
   included `book` and `book_update` events.
 
-Runtime ClickHouse remains disabled by default. The live smoke validates
-feed-managed HTTP delivery and sequence continuity, while production
-deployment and long-term durability remain untested.
+Runtime ClickHouse remains disabled by default in the repository configuration.
+The bounded smoke above validated feed-managed HTTP delivery and sequence
+continuity; the accelerated production installation below validated the
+deployed path, but not long-term durability.
 
-The live observations above are validation evidence, not production evidence.
-Deterministic fault tests are offline-only and are included in the 30 passing
-workspace tests; they cover failure behavior without forcing faults against
-production. Production systemd installation remains untested.
+### Accelerated production installation evidence
 
-`systemd-analyze verify deploy/kraken-feed.service` reported only the expected
-failure that the target binary is not installed at
-`/opt/kraken-rs/bin/kraken-feed` in this workspace; this is not evidence of an
-installed or running production unit.
+On 2026-07-22, an accelerated production installation built successfully with
+`cargo build --release --workspace`. The release binary was installed at
+`/opt/kraken-rs/bin/kraken-feed`; the systemd unit was installed and enabled
+at `/etc/systemd/system/kraken-feed.service`; and
+`systemd-analyze verify deploy/kraken-feed.service` passed. The first start
+exposed and resolved a journal-file-path issue: the configuration pointed at
+`/var/lib/kraken-feed/journal` as a directory, while the code expects a file.
+It was corrected to `/var/lib/kraken-feed/journal/events.journal`, after which
+the service became active.
+
+The production environment was generated from a private `~/.env` without
+exposing credentials here. It enabled ClickHouse HTTP on port `8123` with
+database `kraken_eu`, Futures max `20`, and Spot enabled with max `50`. The
+deployed loopback endpoints were feed TCP `127.0.0.1:6203` and health HTTP
+`127.0.0.1:6204`.
+
+- After restart, systemd was active; `/healthz` returned 200 and `/readyz`
+  returned `ready=true`.
+- `/metrics` reported `events=800` and `unknown=0`; TCP ports `6203` and
+  `6204` were listening.
+- The journal measured `1,162,372` bytes. ClickHouse
+  `kraken_eu.feed_events` contained `7,608` rows with maximum sequence
+  `900000001`.
+- During the short production soak before restart, events rose from `2,370`
+  to `4,918` while `unknown=0`; the service recovered after restart.
+
+This was an accelerated production installation and short soak, not a
+long-term production soak or durability qualification. Longer operational
+soak, failure-recovery, and durability evidence remain outstanding. No
+legal/account eligibility or private-trading claim is made.
 
 ## Recommended v1 universe (revised)
 
@@ -128,8 +152,8 @@ retried twice by default, with bounded timeout and response/error bodies. On
 orderly shutdown, ingestion stops before `FanoutSink::shutdown` drains queued
 records and flushes the journal and enabled ClickHouse sink; shutdown errors
 must be treated as delivery failures. These runtime semantics are implemented;
-the live feed-managed HTTP smoke is validated, while production deployment and
-long-term durability remain untested.
+the live feed-managed HTTP smoke and accelerated production installation are
+validated, while long-term durability remains untested.
 
 ## Implementation order
 
@@ -141,7 +165,7 @@ long-term durability remain untested.
 6. `feat/persist` — landed (journal-first fanout and optional ClickHouse transport)
 7. `feat/deploy-docs` — landed (Prometheus/systemd artifacts)
 
-Observed implementation gates: `cargo test --workspace` — 30 passed;
+Observed implementation gates: `cargo test --workspace` — 32 passed;
 `cargo check --workspace` — OK.
 
 ## Non-goals
