@@ -1,10 +1,39 @@
 # Kraken EU feed runtime
 
-This guide describes the runtime contract for the public, data-only Kraken feed.
-It does not add private API access, trading, or account integration. The current
-workspace is still being implemented in slices; the status page is authoritative
-for what is actually live. Until the listener and discovery slices land, the
-`kraken-feed` binary only validates its environment and reports its configuration.
+This guide describes the implemented runtime contract for the public, data-only
+Kraken feed. It does not add private API access, trading, or account
+integration. The binary includes Futures-first discovery, WebSocket ingestion,
+normalization, TCP output, health/readiness endpoints, metrics, and the
+fail-closed live-mode guard described below. This guide distinguishes those
+implemented paths from the live validation evidence and from production
+deployment, which has not been tested.
+
+## Live validation evidence
+
+On 2026-07-22, a bounded live smoke/soak run exercised the implemented
+Futures-first runtime with isolated validation ports `16203` (feed TCP) and
+`16204` (health HTTP), `KRAKEN_FUTURES_MAX_INSTRUMENTS=2`, and
+`KRAKEN_SPOT_ENABLED=false`. These settings were validation-only and are not
+production defaults.
+
+- Public Futures REST discovery succeeded.
+- A direct Futures WebSocket `/ws/v1` connection returned HTTP 101 and a
+  subscription acknowledgement for `PI_XBTUSD`; the wired `kraken-feed`
+  runtime launched Futures WebSocket ingestion.
+- `/healthz` returned 200 and `/readyz` reached `ready=true`.
+- Six five-second metrics samples showed events increasing from 21 through
+  297, with zero unknown events.
+- TCP `16203` returned valid length-prefixed MessagePack frames of 113–171
+  bytes.
+- After a process restart, readiness recovered to `ready=true` with events at
+  21 and another valid TCP frame.
+
+The ClickHouse sink was not live-tested. An upstream disconnect-triggered
+reconnect was covered by offline WebSocket tests; it was not forced against
+production.
+
+Production deployment remains untested; the deployment section below records
+the intended service contract, not production evidence.
 
 ## Build and run
 
@@ -49,7 +78,7 @@ ready.
 
 ## Observability
 
-When the health listener is implemented, expose:
+The implemented health listener exposes:
 
 - `/healthz` for process liveness;
 - `/readyz` for the fail-closed discovery/subscription gate; and

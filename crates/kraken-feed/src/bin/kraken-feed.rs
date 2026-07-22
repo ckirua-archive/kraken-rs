@@ -10,9 +10,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let transport = KrakenRestClient::new(config.futures_rest_url.clone(), config.spot_rest_url.clone())?;
-    let discovery = MetadataDiscovery::from_transport(transport)
-        .with_futures_filter(config.futures_filter.clone())
-        .with_spot_filter(config.spot_filter.clone());
+    let mut discovery = MetadataDiscovery::from_transport(transport)
+        .with_futures_filter(config.futures_filter.clone());
+    if config.spot_enabled {
+        discovery = discovery.with_spot_filter(config.spot_filter.clone());
+    }
     let snapshot = discovery.discover().await?;
     kraken_feed::run_live(config, snapshot.registry).await?;
     Ok(())

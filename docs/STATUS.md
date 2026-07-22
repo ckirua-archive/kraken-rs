@@ -27,6 +27,30 @@ safe configuration-reporting path.
 | Budgeted ES spot fill | done (implemented after futures) |
 | Journal + ClickHouse (`kraken_eu`) | done (implemented) |
 | systemd / env / runtime docs | done (repository artifacts) |
+ 
+## Live validation evidence
+
+On 2026-07-22, a bounded live smoke/soak run exercised the implemented
+Futures-first runtime with isolated validation ports `16203` (feed TCP) and
+`16204` (health HTTP), `KRAKEN_FUTURES_MAX_INSTRUMENTS=2`, and
+`KRAKEN_SPOT_ENABLED=false`. These settings were validation-only and are not
+production defaults.
+
+- Public Futures REST discovery succeeded.
+- A direct Futures WebSocket `/ws/v1` connection returned HTTP 101 and a
+  subscription acknowledgement for `PI_XBTUSD`; the wired `kraken-feed`
+  runtime launched Futures WebSocket ingestion.
+- `/healthz` returned 200 and `/readyz` reached `ready=true`.
+- Six five-second metrics samples showed events increasing from 21 through
+  297, with zero unknown events.
+- TCP `16203` returned valid length-prefixed MessagePack frames of 113–171
+  bytes.
+- After a process restart, readiness recovered to `ready=true` with events at
+  21 and another valid TCP frame.
+
+The ClickHouse sink was not live-tested. An upstream disconnect-triggered
+reconnect was covered by offline WebSocket tests; it was not forced against
+production.
 
 ## Recommended v1 universe (revised)
 
