@@ -27,7 +27,7 @@ safe configuration-reporting path.
 | Bounded ES spot selection + Spot WS v2 orchestration | done (implemented; live guarded) |
 | Normalize + MessagePack TCP + health/readiness/metrics | done (implemented; live guarded) |
 | Journal-first persistence fanout | done (implemented) |
-| Optional ClickHouse transport (`kraken_eu`) | done (implemented; live insertion untested) |
+| Optional ClickHouse transport (`kraken_eu`) | done (implemented; direct DB smoke validated, feed-managed transport untested) |
 | Deterministic offline fault coverage | done (implemented; included in 30 tests) |
 | Prometheus / systemd / env / runtime artifacts | done (repository artifacts) |
  
@@ -46,15 +46,35 @@ are validation-only and are not production defaults.
 - The journal grew to `22,095` bytes and contained a framed MessagePack
   payload.
 
+The approximately three-minute futures+spot soak used a live process on
+isolated ports `16403` (feed TCP) and `16404` (health HTTP), with Futures max
+10, spot enabled/max 5, journal
+`/tmp/kraken-feed-long-soak.journal`, queue 4096, and batch 64. Twelve samples
+every 15 seconds (~3 minutes) showed `ready=true` every sample, `unknown=0`
+every sample, events `204→4716`, TCP frames `113–171` bytes, and journal
+growth `39,112→808,869` bytes. After stopping and restarting with the same
+journal, after 20 seconds `ready=true`, events were `824`, `unknown=0`, and
+the journal was `974,096` bytes. Both processes were stopped. This exercised
+feed futures+spot runtime continuity, not ClickHouse transport.
+
+Observed using `~/.env` ClickHouse settings without exposing secrets:
+`clickhouse-client` connected to `127.0.0.1:9000` as configured user; the
+native ClickHouse endpoint responded with version `26.6.1.1193`. `schema.sql`
+created `kraken_eu` and `feed_events` successfully. Validation row sequence
+`900000001` round-tripped: it was inserted and queried back successfully. This
+was a direct ClickHouse insertion smoke, not the feed's optional transport;
+runtime ClickHouse transport remains disabled by default.
+
 The live observations above are validation evidence, not production evidence.
 Deterministic fault tests are offline-only and are included in the 30 passing
 workspace tests; they cover failure behavior without forcing faults against
-production. ClickHouse live insertion remains untested.
+production. Production systemd installation and feed-managed ClickHouse
+transport remain untested.
 
-Production installation remains untested. `systemd-analyze verify
-deploy/kraken-feed.service` reported only the expected failure that the target
-binary is not installed at `/opt/kraken-rs/bin/kraken-feed` in this workspace;
-this is not evidence of an installed or running production unit.
+`systemd-analyze verify deploy/kraken-feed.service` reported only the expected
+failure that the target binary is not installed at
+`/opt/kraken-rs/bin/kraken-feed` in this workspace; this is not evidence of an
+installed or running production unit.
 
 ## Recommended v1 universe (revised)
 
