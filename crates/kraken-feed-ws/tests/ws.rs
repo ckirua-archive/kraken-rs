@@ -1,4 +1,7 @@
 use kraken_feed_ws::{decode_futures_message, encode_futures_subscribe, encode_futures_unsubscribe, FuturesBookUpdate, FuturesFeed, FuturesSubscription, FuturesTickerUpdate, FuturesTradeUpdate, FuturesUpdate, FuturesWsConfig, MockTransport, SessionEvent, SpotWsV2Config, SubscriptionSession};
+use futures_util::StreamExt;
+use tokio::net::TcpListener;
+use tokio_tungstenite::{accept_async, tungstenite::Message};
 use kraken_types::{FeedChannel, MarketKey, MetadataSymbol, SubscriptionKey, SymbolRegistry};
 use serde_json::Value;
 
@@ -28,6 +31,96 @@ fn malformed_messages_fail_closed() {
     assert!(decode_futures_message("not-json", 0).is_err());
     assert!(decode_futures_message(r#"{"feed":"book","product_id":"PI_XBTUSD","bids":[{"price":"bad","qty":"1"}]}"#, 0).is_err());
     assert!(decode_futures_message(r#"{"feed":"trade","product_id":"PI_XBTUSD"}"#, 0).is_err());
+}
+
+#[test]
+fn futures_transport_disconnect_is_retryable() {
+    let registry = SymbolRegistry::from_metadata([MetadataSymbol::future("PF_XBTUSD", "flexible_futures")]).unwrap();
+    let mut session = SubscriptionSession::from_registry(MockTransport::new(), &registry);
+    session.transport_mut().fail_next(kraken_feed_ws::TransportError::Closed);
+    assert!(matches!(
+        session.refresh(),
+        Err(kraken_feed_ws::SessionError::Transport(kraken_feed_ws::TransportError::Closed))
+    ));
+    assert!(session.transport().messages().is_empty());
+    assert_eq!(session.refresh().unwrap().subscribed.len(), 4);
+}
+
+#[test]
+fn futures_reconnect_clears_acknowledgements_and_resubscribes() {
+    let registry = SymbolRegistry::from_metadata([MetadataSymbol::future("PF_XBTUSD", "flexible_futures")]).unwrap();
+    let mut session = SubscriptionSession::from_registry(MockTransport::new(), &registry);
+    session.refresh().unwrap();
+    for key in session.desired().iter().cloned().collect::<Vec<_>>() {
+        let feed = match key.channel {
+            FeedChannel::Book => "book",
+            FeedChannel::Trades => "trade",
+            FeedChannel::Ticker => "ticker",
+            FeedChannel::Funding => "funding_rate",
+        };
+        let ack = format!(r#"{{"event":"subscribed","feed":"{feed}","product_ids":["PF_XBTUSD"]}}"#);
+        assert!(matches!(session.handle_message(&ack).unwrap(), SessionEvent::Acknowledged(_)));
+    }
+    assert!(session.acknowledged().len() == session.desired().len());
+    session.prepare_reconnect();
+    assert!(session.acknowledged().is_empty());
+    assert_eq!(session.refresh().unwrap().subscribed.len(), 4);
+}
+
+#[test]
+fn subscription_rejection_is_recorded_and_explicitly_retryable() {
+    let registry = SymbolRegistry::from_metadata([MetadataSymbol::future("PF_XBTUSD", "flexible_futures")]).unwrap();
+    let mut session = SubscriptionSession::from_registry(MockTransport::new(), &registry);
+    let key = SubscriptionKey::new(MarketKey::future("PF_XBTUSD"), FeedChannel::Book);
+    session.refresh().unwrap();
+    let event = session.handle_message(
+        r#"{"event":"error","feed":"book","product_ids":["PF_XBTUSD"],"message":"permission denied"}"#,
+    ).unwrap();
+    assert_eq!(
+        event,
+        SessionEvent::Rejected { key: key.clone(), reason: "permission denied".into() }
+    );
+    assert_eq!(session.rejected().get(&key).map(String::as_str), Some("permission denied"));
+    assert!(session.refresh().unwrap().is_empty());
+    assert!(session.retry_rejected(&key));
+    assert_eq!(session.refresh().unwrap().subscribed, vec![key]);
+}
+
+#[test]
+fn subscription_response_malformed_json_fails_closed() {
+    let registry = SymbolRegistry::from_metadata([MetadataSymbol::future("PF_XBTUSD", "flexible_futures")]).unwrap();
+    let mut session = SubscriptionSession::from_registry(MockTransport::new(), &registry);
+    session.refresh().unwrap();
+    assert!(matches!(session.handle_message("{"), Err(kraken_feed_ws::SessionError::Json(_))));
+}
+
+#[tokio::test]
+async fn spot_connect_failure_then_reconnect_resubscribes() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (first, _) = listener.accept().await.unwrap();
+        drop(first);
+        let (second, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(second).await.unwrap();
+        let message = socket.next().await.unwrap().unwrap();
+        let Message::Text(text) = message else { panic!("expected spot subscription") };
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["method"], "subscribe");
+        assert_eq!(value["params"]["channel"], "book");
+        assert_eq!(value["params"]["symbol"][0], "XBT/USD");
+    });
+    let config = SpotWsV2Config::new(format!("ws://ws.kraken.com@{address}")).unwrap();
+    let session = kraken_feed_ws::SpotWsV2Session::new(config).unwrap();
+    assert!(session.connect().await.is_err());
+    let mut connection = session.connect().await.unwrap();
+    let subscription = kraken_feed_ws::SpotSubscription::new(
+        kraken_feed_ws::SpotFeed::Book,
+        ["XBT/USD"],
+    ).unwrap();
+    connection.send_subscription(&subscription).await.unwrap();
+    connection.close().await.unwrap();
+    server.await.unwrap();
 }
 
 #[test]

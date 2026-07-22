@@ -32,7 +32,12 @@ impl KrakenRestClient {
 }
 impl RestTransport for KrakenRestClient {
     fn request<'a>(&'a self, request: RestRequest) -> BoxRestFuture<'a> { Box::pin(async move {
-        let url = match request { RestRequest::FuturesInstruments => self.futures_url.as_ref(), RestRequest::SpotAssetPairs => self.spot_url.as_ref() };
+        let url = match request {
+            RestRequest::FuturesInstruments => self.futures_url.to_string(),
+            RestRequest::SpotAssetPairs => {
+                if self.spot_url.contains('?') { self.spot_url.to_string() } else { format!("{}?country_code=ES", self.spot_url) }
+            }
+        };
         let response = self.client.get(url).send().await.map_err(|e| DiscoveryError::Transport(e.to_string()))?;
         let status = response.status(); let body = response.text().await.map_err(|e| DiscoveryError::Transport(e.to_string()))?;
         if !status.is_success() { return Err(DiscoveryError::HttpStatus { status: status.as_u16(), body: body.chars().take(512).collect() }); }

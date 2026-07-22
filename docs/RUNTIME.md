@@ -2,38 +2,38 @@
 
 This guide describes the implemented runtime contract for the public, data-only
 Kraken feed. It does not add private API access, trading, or account
-integration. The binary includes Futures-first discovery, WebSocket ingestion,
-normalization, TCP output, health/readiness endpoints, metrics, and the
-fail-closed live-mode guard described below. This guide distinguishes those
-implemented paths from the live validation evidence and from production
-deployment, which has not been tested.
+integration. The binary includes typed Futures discovery and WebSocket
+ingestion, bounded ES spot selection with Spot WS v2 orchestration,
+normalization, TCP output, health/readiness endpoints, metrics, journal-first
+persistence fanout, an optional ClickHouse transport, and the fail-closed
+live-mode guard described below. This guide distinguishes implemented code from
+observed live behavior, deterministic offline fault tests, and unexecuted
+production deployment.
 
 ## Live validation evidence
 
-On 2026-07-22, a bounded live smoke/soak run exercised the implemented
-Futures-first runtime with isolated validation ports `16203` (feed TCP) and
-`16204` (health HTTP), `KRAKEN_FUTURES_MAX_INSTRUMENTS=2`, and
-`KRAKEN_SPOT_ENABLED=false`. These settings were validation-only and are not
-production defaults.
+On 2026-07-22, a bounded live validation run exercised Futures ingestion,
+bounded ES spot selection, and Spot WS v2 orchestration with isolated
+validation-only ports `16303` (feed TCP) and `16304` (health HTTP). It used
+`KRAKEN_FUTURES_MAX_INSTRUMENTS=2`, `KRAKEN_SPOT_ENABLED=true`, and
+`KRAKEN_SPOT_MAX_PAIRS=2`; it wrote to the validation-only journal
+`/tmp/kraken-feed-validation.journal`. These ports, settings, and journal path
+are validation-only and are not production defaults.
 
-- Public Futures REST discovery succeeded.
-- A direct Futures WebSocket `/ws/v1` connection returned HTTP 101 and a
-  subscription acknowledgement for `PI_XBTUSD`; the wired `kraken-feed`
-  runtime launched Futures WebSocket ingestion.
-- `/healthz` returned 200 and `/readyz` reached `ready=true`.
-- Six five-second metrics samples showed events increasing from 21 through
-  297, with zero unknown events.
-- TCP `16203` returned valid length-prefixed MessagePack frames of 113–171
-  bytes.
-- After a process restart, readiness recovered to `ready=true` with events at
-  21 and another valid TCP frame.
+- `/healthz` returned 200 and `/readyz` returned `ready=true`.
+- After 8 seconds, `/metrics` reported `events=94` and `unknown=0`.
+- The journal grew to `22,095` bytes and contained a framed MessagePack
+  payload.
 
-The ClickHouse sink was not live-tested. An upstream disconnect-triggered
-reconnect was covered by offline WebSocket tests; it was not forced against
-production.
+The live observations above are validation evidence, not production evidence.
+Deterministic fault tests are offline-only and are included in the 30 passing
+workspace tests; they cover failure behavior without forcing faults against
+production. ClickHouse live insertion remains untested.
 
 Production deployment remains untested; the deployment section below records
-the intended service contract, not production evidence.
+the intended service contract, not production evidence. `systemd-analyze verify
+deploy/kraken-feed.service` reported only the expected failure that the target
+binary is not installed at `/opt/kraken-rs/bin/kraken-feed` in this workspace.
 
 ## Build and run
 
@@ -64,17 +64,18 @@ only `type` values `flexible_futures` and `futures_inverse` by default, with
 not proof that every contract is eligible for an individual Spain/EU account;
 there is no reliable public country filter on the futures endpoint.
 
-Spot is a secondary, budgeted fill. After futures discovery is healthy, use
+Spot is a secondary, budgeted fill and is orchestrated through the implemented
+Spot WS v2 session. After futures discovery is healthy, use
 `AssetPairs?country_code=ES`, retain `status=online`, prefer liquid EUR/USD
 majors, and enforce `KRAKEN_SPOT_MAX_PAIRS` (the example uses `50`). Never
 subscribe to the complete online ES list by default. Do not assume USDT pairs
 exist merely because another venue offers them.
 
 Readiness is fail-closed: `/readyz` must remain non-ready until the futures
-registry has been loaded and the desired subscription set has been applied.
-A running process, a successful TCP bind, or a liveness response is not enough.
-Discovery, subscription, and upstream errors must not be hidden by reporting
-ready.
+registry has been loaded and the desired Futures/Spot subscription set has
+been applied. A running process, a successful TCP bind, or a liveness response
+is not enough. Discovery, subscription, and upstream errors must not be hidden
+by reporting ready.
 
 ## Observability
 
@@ -90,9 +91,20 @@ unknown symbols, and a spot count above its configured hard cap. Keep logs in
 `journalctl -u kraken-feed`; include the selected futures types, discovery
 counts, spot budget, and readiness transitions without logging credentials.
 
-The append-only local journal is `/var/lib/kraken-feed/journal`. If a ClickHouse
-sink is enabled, use the distinct database name `kraken_eu`; it must not share a
-database with the hip-3 or deribit-btc feeds.
+The append-only local journal is `/var/lib/kraken-feed/journal`. Persistence is
+journal-first: normalized events are written as framed records before the
+optional ClickHouse fanout. The optional ClickHouse transport remains
+unconfigured and live insertion remains untested; when enabled, use the
+distinct database name `kraken_eu`, which must not be shared with the hip-3 or
+deribit-btc feeds.
+
+The repository also contains the implemented monitoring and service artifacts:
+[`../deploy/prometheus-kraken-feed.yml`](../deploy/prometheus-kraken-feed.yml),
+[`../deploy/kraken-feed-alerts.yml`](../deploy/kraken-feed-alerts.yml), and the
+systemd unit described below. These are deployment artifacts, not evidence of
+an installed production service. `systemd-analyze verify
+deploy/kraken-feed.service` reported only the expected failure that the target
+binary is not installed at `/opt/kraken-rs/bin/kraken-feed` in this workspace.
 
 ## Deployment
 
@@ -112,8 +124,8 @@ journalctl -u kraken-feed.service -f
 Keep the service and ClickHouse paths unique to `kraken-feed`/`kraken_eu`.
 The unit binds loopback ports and grants write access only to its journal state.
 The example deliberately contains no passwords, tokens, API keys, or other
-credentials; inject any separately managed sink credential out of band if a
-future persistence implementation requires one.
+credentials; inject any separately managed sink credential out of band if
+ClickHouse is explicitly enabled and reviewed.
 
 ## Non-goals
 

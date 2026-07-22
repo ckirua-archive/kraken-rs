@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use kraken_types::{FuturesFilter, SpotFilter};
 use std::{env, time::Duration};
 use thiserror::Error;
@@ -34,6 +35,9 @@ pub struct FeedConfig {
     pub max_response_bytes: usize,
     pub tcp_max_frame_bytes: usize,
     pub trade_capacity: usize,
+    pub journal_path: PathBuf,
+    pub persistence_queue_capacity: usize,
+    pub persistence_batch_size: usize,
     pub live: bool,
     pub futures_filter: FuturesFilter,
     pub spot_filter: SpotFilter,
@@ -57,6 +61,9 @@ impl Default for FeedConfig {
             max_response_bytes: 8 * 1024 * 1024,
             tcp_max_frame_bytes: 4 * 1024 * 1024,
             trade_capacity: 256,
+            journal_path: PathBuf::from("kraken-feed.journal"),
+            persistence_queue_capacity: 1024,
+            persistence_batch_size: 128,
             live: false,
             futures_filter: FuturesFilter::default(),
             spot_filter: SpotFilter::default(),
@@ -86,6 +93,9 @@ impl FeedConfig {
         if let Some(v) = get("KRAKEN_MAX_RESPONSE_BYTES") { c.max_response_bytes = usize_value("KRAKEN_MAX_RESPONSE_BYTES", v)?; }
         if let Some(v) = get("KRAKEN_TCP_MAX_FRAME_BYTES") { c.tcp_max_frame_bytes = usize_value("KRAKEN_TCP_MAX_FRAME_BYTES", v)?; }
         if let Some(v) = get("KRAKEN_TRADE_CAPACITY") { c.trade_capacity = usize_value("KRAKEN_TRADE_CAPACITY", v)?; }
+        if let Some(v) = get("KRAKEN_JOURNAL_PATH") { c.journal_path = PathBuf::from(nonempty("KRAKEN_JOURNAL_PATH", v)?); }
+        if let Some(v) = get("KRAKEN_PERSISTENCE_QUEUE_CAPACITY") { c.persistence_queue_capacity = usize_value("KRAKEN_PERSISTENCE_QUEUE_CAPACITY", v)?; }
+        if let Some(v) = get("KRAKEN_PERSISTENCE_BATCH_SIZE") { c.persistence_batch_size = usize_value("KRAKEN_PERSISTENCE_BATCH_SIZE", v)?; }
         if let Some(v) = get("KRAKEN_FEED_LIVE") { c.live = boolean("KRAKEN_FEED_LIVE", v)?; }
         Ok(c)
     }

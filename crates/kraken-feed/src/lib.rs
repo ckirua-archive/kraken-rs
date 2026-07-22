@@ -6,6 +6,7 @@ pub mod normalize;
 pub mod core;
 pub mod tcp;
 pub mod server;
+pub mod persistence;
 pub mod health;
 
 pub use config::{ConfigError, FeedConfig, DEFAULT_FEED_PORT, DEFAULT_HEALTH_PORT};
@@ -15,43 +16,111 @@ pub use core::{FeedCore, FeedCoreError, FeedHealth, Readiness};
 pub use tcp::*;
 pub use server::FeedServer;
 pub use health::HealthServer;
-use kraken_feed_ws::{FuturesUpdate, FuturesWsConfig, FuturesWsSession};
-use kraken_types::{FeedChannel, SubscriptionKey, SymbolRegistry};
+use kraken_feed_ws::{
+    FuturesUpdate, FuturesWsConfig, FuturesWsSession, SpotFeed, SpotSubscription, SpotUpdate,
+    SpotWsV2Config, SpotWsV2Session,
+};
+use kraken_types::{FeedChannel, MarketKind, SubscriptionKey, SymbolRegistry};
+use persistence::{FanoutSink, PersistenceConfig};
+use serde_json::Value;
 use std::sync::{Arc, Mutex};
-use tokio::{sync::{watch, RwLock}};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{watch, RwLock};
 
 /// Compose loopback servers with the futures websocket ingestion task. Live mode
 /// is deliberately explicit; callers must pass `KRAKEN_FEED_LIVE=true` before
 /// any network transport is used.
 pub async fn run_live(config: FeedConfig, registry: SymbolRegistry) -> Result<(), std::io::Error> {
-    let registry = futures_runtime_registry(registry, config.futures_max_instruments)?;
-    let core = Arc::new(RwLock::new(FeedCore::from_registry(registry.clone()).map_err(|e| std::io::Error::other(e.to_string()))?));
+    let spot_symbols = spot_runtime_symbols(&registry, config.spot_enabled, config.spot_max_pairs);
+    let futures_registry = futures_runtime_registry(registry, config.futures_max_instruments)?;
+    let core = Arc::new(RwLock::new(
+        FeedCore::from_registry(futures_registry)
+            .map_err(|e| std::io::Error::other(e.to_string()))?,
+    ));
+    let sink = FanoutSink::start_journal(
+        PersistenceConfig::new(config.journal_path.clone())
+            .with_queue_capacity(config.persistence_queue_capacity)
+            .with_batch_size(config.persistence_batch_size),
+    )
+    .map_err(|e| std::io::Error::other(e.to_string()))?;
     let feed_listener = tokio::net::TcpListener::bind((config.feed_host.as_str(), config.feed_port)).await?;
     let health_listener = tokio::net::TcpListener::bind((config.health_host.as_str(), config.health_port)).await?;
     let feed = FeedServer::new(core.clone()).with_max_frame(config.tcp_max_frame_bytes);
     let health = HealthServer::new(core.clone());
-    let ws_config = FuturesWsConfig::new(config.futures_ws_url.clone()).map_err(|e| std::io::Error::other(e.to_string()))?;
-    let mut ws_session = FuturesWsSession::new(ws_config).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let ws_config = FuturesWsConfig::new(config.futures_ws_url.clone())
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut ws_session = FuturesWsSession::new(ws_config)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     let desired = core.read().await.desired_subscriptions().clone();
     ws_session.set_desired(desired);
+    let spot_session = if spot_symbols.is_empty() || !config.spot_enabled {
+        None
+    } else {
+        Some(
+            SpotWsV2Session::new(
+                SpotWsV2Config::new(config.spot_ws_url.clone())
+                    .map_err(|e| std::io::Error::other(e.to_string()))?,
+            )
+            .map_err(|e| std::io::Error::other(e.to_string()))?,
+        )
+    };
+    let spot_subscriptions = spot_subscriptions(&spot_symbols)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut ws_task = tokio::spawn(run_futures_ingestion(ws_session, core, feed.clone(), shutdown_rx, shutdown_tx.clone()));
-    let mut feed_task = tokio::spawn(feed.serve(feed_listener));
+    let mut ws_task = tokio::spawn(run_futures_ingestion(
+        ws_session,
+        core.clone(),
+        feed.clone(),
+        sink.clone(),
+        shutdown_rx.clone(),
+        shutdown_tx.clone(),
+    ));
+    let mut feed_task = tokio::spawn(feed.clone().serve(feed_listener));
     let mut health_task = tokio::spawn(health.serve(health_listener));
+    let mut spot_task = spot_session.map(|session| {
+        tokio::spawn(run_spot_ingestion(
+            session,
+            spot_subscriptions,
+            feed.clone(),
+            sink.clone(),
+            shutdown_rx,
+            shutdown_tx.clone(),
+        ))
+    });
 
-    let outcome = tokio::select! {
-        result = &mut ws_task => join_result("futures websocket", result),
-        result = &mut feed_task => join_result("feed TCP server", result),
-        result = &mut health_task => join_result("health server", result),
+    let outcome = if let Some(task) = spot_task.as_mut() {
+        tokio::select! {
+            result = &mut ws_task => join_result("futures websocket", result),
+            result = &mut *task => join_result("spot websocket", result),
+            result = &mut feed_task => join_result("feed TCP server", result),
+            result = &mut health_task => join_result("health server", result),
+            result = tokio::signal::ctrl_c() => result.map_err(|e| std::io::Error::other(format!("shutdown signal: {e}"))),
+        }
+    } else {
+        tokio::select! {
+            result = &mut ws_task => join_result("futures websocket", result),
+            result = &mut feed_task => join_result("feed TCP server", result),
+            result = &mut health_task => join_result("health server", result),
+            result = tokio::signal::ctrl_c() => result.map_err(|e| std::io::Error::other(format!("shutdown signal: {e}"))),
+        }
     };
     let _ = shutdown_tx.send(true);
     ws_task.abort();
     feed_task.abort();
     health_task.abort();
+    if let Some(task) = spot_task.as_mut() {
+        task.abort();
+    }
     let _ = ws_task.await;
     let _ = feed_task.await;
     let _ = health_task.await;
+    if let Some(task) = spot_task {
+        let _ = task.await;
+    }
+    if let Err(error) = sink.shutdown().await {
+        return Err(std::io::Error::other(format!("persistence shutdown failed: {error}")));
+    }
     outcome
 }
 fn futures_runtime_registry(registry: SymbolRegistry, max: Option<usize>) -> Result<SymbolRegistry, std::io::Error> {
@@ -62,6 +131,32 @@ fn futures_runtime_registry(registry: SymbolRegistry, max: Option<usize>) -> Res
     SymbolRegistry::new(symbols).map_err(|error| std::io::Error::other(error.to_string()))
 }
 
+fn spot_runtime_symbols(
+    registry: &SymbolRegistry,
+    enabled: bool,
+    max_pairs: usize,
+) -> Vec<String> {
+    if !enabled || max_pairs == 0 {
+        return Vec::new();
+    }
+    registry
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.key.kind == MarketKind::Spot && symbol.is_active())
+        .map(|symbol| symbol.key.symbol.clone())
+        .take(max_pairs)
+        .collect()
+}
+
+fn spot_subscriptions(symbols: &[String]) -> Result<Vec<SpotSubscription>, kraken_feed_ws::SessionError> {
+    if symbols.is_empty() {
+        return Ok(Vec::new());
+    }
+    [SpotFeed::Book, SpotFeed::Trades, SpotFeed::Ticker]
+        .into_iter()
+        .map(|feed| SpotSubscription::new(feed, symbols.iter().cloned()).map_err(|e| kraken_feed_ws::SessionError::Config(e)))
+        .collect()
+}
 
 fn join_result<T>(name: &str, result: Result<Result<T, std::io::Error>, tokio::task::JoinError>) -> Result<(), std::io::Error> {
     match result {
@@ -75,6 +170,7 @@ async fn run_futures_ingestion(
     session: FuturesWsSession,
     core: Arc<RwLock<FeedCore>>,
     feed: FeedServer,
+    sink: FanoutSink,
     shutdown: watch::Receiver<bool>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<(), std::io::Error> {
@@ -82,11 +178,13 @@ async fn run_futures_ingestion(
     let callback_error = adapter_error.clone();
     let callback_core = core.clone();
     let callback_feed = feed.clone();
+    let callback_sink = sink.clone();
     let callback_shutdown = shutdown_tx.clone();
     let result = session.run(shutdown.clone(), move |update| {
         let callback_error = callback_error.clone();
         let callback_core = callback_core.clone();
         let callback_feed = callback_feed.clone();
+        let callback_sink = callback_sink.clone();
         let callback_shutdown = callback_shutdown.clone();
         async move {
             if let FuturesUpdate::Subscription(ack) = &update {
@@ -110,6 +208,12 @@ async fn run_futures_ingestion(
                     state.mark_connected();
                     state.apply_event(event.clone());
                     drop(state);
+                    if let Err(error) = callback_sink.try_submit(event.clone()) {
+                        *callback_error.lock().expect("adapter error mutex poisoned") =
+                            Some(format!("persistence submission failed: {error}"));
+                        let _ = callback_shutdown.send(true);
+                        return;
+                    }
                     callback_feed.publish(event);
                 }
                 Ok(None) => {
@@ -136,6 +240,87 @@ async fn run_futures_ingestion(
         }
     }
 }
+async fn run_spot_ingestion(
+    session: SpotWsV2Session,
+    subscriptions: Vec<SpotSubscription>,
+    feed: FeedServer,
+    sink: FanoutSink,
+    shutdown: watch::Receiver<bool>,
+    shutdown_tx: watch::Sender<bool>,
+) -> Result<(), std::io::Error> {
+    let callback_error = Arc::new(Mutex::new(None::<String>));
+    let callback_error_ref = callback_error.clone();
+    let callback_feed = feed.clone();
+    let callback_sink = sink.clone();
+    let callback_shutdown = shutdown_tx.clone();
+    let result = session
+        .run(subscriptions, shutdown.clone(), move |update| {
+            let callback_error = callback_error_ref.clone();
+            let callback_feed = callback_feed.clone();
+            let callback_sink = callback_sink.clone();
+            let callback_shutdown = callback_shutdown.clone();
+            async move {
+                match update {
+                    SpotUpdate::Subscription(ack) if !ack.success => {
+                        let reason = ack.error.unwrap_or_else(|| "spot subscription rejected".into());
+                        *callback_error.lock().expect("spot adapter error mutex poisoned") =
+                            Some(reason);
+                        let _ = callback_shutdown.send(true);
+                    }
+                    SpotUpdate::Data(value) => match normalize_spot_events(&value, now_ms()) {
+                        Ok(events) => {
+                            for event in events {
+                                if let Err(error) = callback_sink.try_submit(event.clone()) {
+                                    *callback_error.lock().expect("spot adapter error mutex poisoned") =
+                                        Some(format!("persistence submission failed: {error}"));
+                                    let _ = callback_shutdown.send(true);
+                                    return;
+                                }
+                                callback_feed.publish(event);
+                            }
+                        }
+                        Err(error) => {
+                            *callback_error.lock().expect("spot adapter error mutex poisoned") =
+                                Some(error.to_string());
+                            let _ = callback_shutdown.send(true);
+                        }
+                    },
+                    SpotUpdate::Subscription(_) | SpotUpdate::Heartbeat | SpotUpdate::Unknown(_) => {}
+                }
+            }
+        })
+        .await;
+    if let Some(error) = callback_error.lock().expect("spot adapter error mutex poisoned").take() {
+        return Err(std::io::Error::other(error));
+    }
+    match result {
+        Ok(()) if *shutdown.borrow() => Ok(()),
+        Ok(()) => Err(std::io::Error::other("spot websocket stopped unexpectedly")),
+        Err(error) => Err(std::io::Error::other(error.to_string())),
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or_default()
+}
+fn normalize_spot_events(value: &Value, received_at_ms: u64) -> Result<Vec<kraken_types::FeedEvent>, NormalizeError> {
+    let Some(rows) = value.get("data").and_then(Value::as_array) else {
+        return normalize_spot(value, received_at_ms).map(|event| vec![event]);
+    };
+    let object = value.as_object().ok_or(NormalizeError::NotObject)?;
+    rows.iter()
+        .map(|row| {
+            let mut wrapped = object.clone();
+            wrapped.insert("data".to_owned(), row.clone());
+            normalize_spot(&Value::Object(wrapped), received_at_ms)
+        })
+        .collect()
+}
+
+
 
 fn acknowledged_keys(feed: Option<&str>, products: &[String]) -> Vec<SubscriptionKey> {
     let channel = match feed {
@@ -146,4 +331,29 @@ fn acknowledged_keys(feed: Option<&str>, products: &[String]) -> Vec<Subscriptio
         _ => return Vec::new(),
     };
     products.iter().map(|product| SubscriptionKey::new(kraken_types::MarketKey::future(product.clone()), channel.clone())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kraken_types::{MetadataSymbol, QuoteCurrency};
+
+    #[test]
+    fn spot_selection_is_disabled_and_hard_capped() {
+        let registry = SymbolRegistry::from_metadata([
+            MetadataSymbol::future("PF_XBTUSD", "perpetual"),
+            MetadataSymbol::spot("XBT/USD", "XBT", QuoteCurrency::Usd),
+            MetadataSymbol::spot("ETH/USD", "ETH", QuoteCurrency::Usd),
+            MetadataSymbol::spot("SOL/USD", "SOL", QuoteCurrency::Usd),
+        ])
+        .unwrap();
+        assert!(spot_runtime_symbols(&registry, false, 10).is_empty());
+        assert_eq!(
+            spot_runtime_symbols(&registry, true, 2),
+            vec!["ETH/USD".to_owned(), "SOL/USD".to_owned()]
+        );
+        let subscriptions = spot_subscriptions(&spot_runtime_symbols(&registry, true, 2)).unwrap();
+        assert_eq!(subscriptions.len(), 3);
+        assert!(subscriptions.iter().all(|subscription| subscription.symbols.len() == 2));
+    }
 }

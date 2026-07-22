@@ -1,0 +1,371 @@
+#![allow(clippy::module_name_repetitions)]
+
+//! Non-blocking persistence fanout for normalized feed events.
+//!
+//! Websocket callbacks use [`FanoutSink::try_submit`] and therefore never wait
+//! for disk or HTTP I/O. A full queue is reported to the caller instead of
+//! silently dropping an event; callers that must preserve every event can use
+//! [`FanoutSink::submit`].
+
+use kraken_clickhouse::{encode_json_each_rows, ClickHouseConfig, ClickHouseError};
+use kraken_journal::{JournalError, JournalRecord};
+use kraken_types::FeedEvent;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use thiserror::Error;
+use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::task::JoinHandle;
+
+/// Boxed asynchronous ClickHouse transport, deliberately independent of an
+/// HTTP client so offline tests can deterministically fail or retry requests.
+pub type TransportFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'static>>;
+
+/// Transport used by [`FanoutSink`] for JSONEachRow batches.
+pub trait JsonEachRowTransport: Send + Sync + 'static {
+    fn send_batch(&self, endpoint: String, body: String) -> TransportFuture;
+}
+struct DisabledTransport;
+impl JsonEachRowTransport for DisabledTransport {
+    fn send_batch(&self, _endpoint: String, _body: String) -> TransportFuture {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Persistence worker settings. ClickHouse remains disabled unless both a
+/// configuration and a transport are supplied to [`FanoutSink::start`].
+#[derive(Clone, Debug)]
+pub struct PersistenceConfig {
+    pub journal_path: PathBuf,
+    pub queue_capacity: usize,
+    pub batch_size: usize,
+    pub clickhouse: Option<ClickHouseConfig>,
+    pub clickhouse_retries: usize,
+}
+
+impl PersistenceConfig {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            journal_path: path.into(),
+            queue_capacity: 1024,
+            batch_size: 128,
+            clickhouse: None,
+            clickhouse_retries: 2,
+        }
+    }
+
+    pub fn with_queue_capacity(mut self, capacity: usize) -> Self {
+        self.queue_capacity = capacity.max(1);
+        self
+    }
+
+    pub fn with_batch_size(mut self, size: usize) -> Self {
+        self.batch_size = size.max(1);
+        self
+    }
+
+    pub fn with_clickhouse(mut self, config: ClickHouseConfig) -> Self {
+        self.clickhouse = Some(config);
+        self
+    }
+
+    pub fn with_clickhouse_retries(mut self, retries: usize) -> Self {
+        self.clickhouse_retries = retries;
+        self
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum PersistenceError {
+    #[error("journal persistence failed: {0}")]
+    Journal(#[from] JournalError),
+    #[error("ClickHouse projection failed: {0}")]
+    ClickHouse(#[from] ClickHouseError),
+    #[error("ClickHouse transport failed: {0}")]
+    Transport(String),
+    #[error("persistence queue is full")]
+    QueueFull,
+    #[error("persistence worker is closed")]
+    Closed,
+    #[error("persistence worker failed: {0}")]
+    Worker(String),
+    #[error("persistence path is empty")]
+    InvalidPath,
+}
+
+enum Command {
+    Record(JournalRecord),
+    Flush(oneshot::Sender<Result<(), PersistenceError>>),
+    Shutdown(oneshot::Sender<Result<(), PersistenceError>>),
+}
+
+/// A bounded, asynchronous fanout sink for journal and optional ClickHouse
+/// persistence. Cloning the sink is cheap and preserves one global sequence.
+#[derive(Clone)]
+pub struct FanoutSink {
+    tx: mpsc::Sender<Command>,
+    next_sequence: Arc<std::sync::atomic::AtomicU64>,
+    worker: Arc<Mutex<Option<JoinHandle<Result<(), PersistenceError>>>>>,
+}
+
+impl FanoutSink {
+    /// Start a worker. No files are opened and no network request is made by
+    /// this constructor; I/O starts only after an event is submitted.
+    pub fn start<T>(
+        config: PersistenceConfig,
+        transport: Option<Arc<T>>,
+    ) -> Result<Self, PersistenceError>
+    where
+        T: JsonEachRowTransport,
+    {
+        if config.journal_path.as_os_str().is_empty() {
+            return Err(PersistenceError::InvalidPath);
+        }
+        let (tx, rx) = mpsc::channel(config.queue_capacity.max(1));
+        let clickhouse = config.clickhouse.map(|cfg| {
+            let transport = transport
+                .as_ref()
+                .map(|value| Arc::clone(value) as Arc<dyn JsonEachRowTransport>);
+            (cfg, transport, config.clickhouse_retries)
+        });
+        let worker = tokio::spawn(run_worker(
+            rx,
+            config.journal_path,
+            config.batch_size.max(1),
+            clickhouse,
+        ));
+        Ok(Self {
+            tx,
+            next_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            worker: Arc::new(Mutex::new(Some(worker))),
+        })
+    }
+    /// Start journal persistence with ClickHouse disabled.
+    pub fn start_journal(config: PersistenceConfig) -> Result<Self, PersistenceError> {
+        Self::start(config, None::<Arc<DisabledTransport>>)
+    }
+
+    /// Submit an already sequenced record without waiting for the worker.
+    pub fn try_submit_record(&self, record: JournalRecord) -> Result<(), PersistenceError> {
+        self.tx
+            .try_send(Command::Record(record))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => PersistenceError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => PersistenceError::Closed,
+            })
+    }
+
+    /// Submit an event without waiting for disk or HTTP. Queue saturation is
+    /// explicit, allowing the caller to apply its own lossless backpressure.
+    pub fn try_submit(&self, event: FeedEvent) -> Result<u64, PersistenceError> {
+        let sequence = self
+            .next_sequence
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.try_submit_record(JournalRecord::new(sequence, event))?;
+        Ok(sequence)
+    }
+
+    /// Lossless asynchronous submission. This waits only for queue capacity,
+    /// never for disk or ClickHouse transport completion.
+    pub async fn submit_record(&self, record: JournalRecord) -> Result<(), PersistenceError> {
+        self.tx
+            .send(Command::Record(record))
+            .await
+            .map_err(|_| PersistenceError::Closed)
+    }
+
+    pub async fn submit(&self, event: FeedEvent) -> Result<u64, PersistenceError> {
+        let sequence = self
+            .next_sequence
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.submit_record(JournalRecord::new(sequence, event)).await?;
+        Ok(sequence)
+    }
+
+    /// Wait until all records submitted before this call are durable and, when
+    /// enabled, accepted by ClickHouse. A transport failure is returned here.
+    pub async fn flush(&self) -> Result<(), PersistenceError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .send(Command::Flush(reply))
+            .await
+            .map_err(|_| PersistenceError::Closed)?;
+        response.await.map_err(|_| PersistenceError::Closed)?
+    }
+
+    /// Flush and stop the worker. Calling this more than once is harmless.
+    pub async fn shutdown(&self) -> Result<(), PersistenceError> {
+        let (reply, response) = oneshot::channel();
+        if self.tx.send(Command::Shutdown(reply)).await.is_err() {
+            if let Some(worker) = self.worker.lock().await.take() {
+                return match worker.await {
+                    Ok(result) => result,
+                    Err(error) => Err(PersistenceError::Worker(error.to_string())),
+                };
+            }
+            return Ok(());
+        }
+        let result = response.await.map_err(|_| PersistenceError::Closed)?;
+        if let Some(worker) = self.worker.lock().await.take() {
+            match worker.await {
+                Ok(worker_result) => worker_result.and(result),
+                Err(error) => Err(PersistenceError::Worker(error.to_string())),
+            }
+        } else {
+            result
+        }
+    }
+}
+
+async fn run_worker(
+    mut rx: mpsc::Receiver<Command>,
+    journal_path: PathBuf,
+    batch_size: usize,
+    clickhouse: Option<(ClickHouseConfig, Option<Arc<dyn JsonEachRowTransport>>, usize)>,
+) -> Result<(), PersistenceError> {
+    while let Some(command) = rx.recv().await {
+        let first = match command {
+            Command::Record(record) => record,
+            Command::Flush(reply) => {
+                let _ = reply.send(Ok(()));
+                continue;
+            }
+            Command::Shutdown(reply) => {
+                let _ = reply.send(Ok(()));
+                return Ok(());
+            }
+        };
+        let mut batch = vec![first];
+        let mut control = None;
+        while batch.len() < batch_size {
+            match rx.try_recv() {
+                Ok(Command::Record(record)) => batch.push(record),
+                Ok(Command::Flush(reply)) => {
+                    control = Some((false, reply));
+                    break;
+                }
+                Ok(Command::Shutdown(reply)) => {
+                    control = Some((true, reply));
+                    break;
+                }
+                Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        let result = persist_batch(&journal_path, &batch, clickhouse.as_ref()).await;
+        if let Some((shutdown, reply)) = control {
+            let _ = reply.send(result.as_ref().map(|_| ()).map_err(clone_error));
+            if shutdown {
+                return result;
+            }
+        }
+        result?;
+    }
+    Ok(())
+}
+
+async fn persist_batch(
+    path: &Path,
+    records: &[JournalRecord],
+    clickhouse: Option<&(ClickHouseConfig, Option<Arc<dyn JsonEachRowTransport>>, usize)>,
+) -> Result<(), PersistenceError> {
+    kraken_journal::append_records(path, records).await?;
+    let Some((config, Some(transport), retries)) = clickhouse else {
+        return Ok(());
+    };
+    let body = encode_json_each_rows(records)?;
+    let attempts = retries.saturating_add(1);
+    let mut last_error = None;
+    for _ in 0..attempts {
+        match transport.send_batch(config.insert_url(), body.clone()).await {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(PersistenceError::Transport(last_error.unwrap_or_else(|| "unknown transport failure".to_owned())))
+}
+
+fn clone_error(error: &PersistenceError) -> PersistenceError {
+    match error {
+        PersistenceError::Journal(error) => PersistenceError::Worker(error.to_string()),
+        PersistenceError::ClickHouse(error) => PersistenceError::Worker(error.to_string()),
+        PersistenceError::Transport(error) => PersistenceError::Transport(error.clone()),
+        PersistenceError::QueueFull => PersistenceError::QueueFull,
+        PersistenceError::Closed => PersistenceError::Closed,
+        PersistenceError::Worker(error) => PersistenceError::Worker(error.clone()),
+        PersistenceError::InvalidPath => PersistenceError::InvalidPath,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kraken_journal::read_records_from_path_async;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn event(sequence: u64) -> FeedEvent {
+        FeedEvent::Trade {
+            symbol: "PF_XBTUSD".to_owned(),
+            price: sequence as f64,
+            quantity: 1.0,
+            timestamp_ms: sequence,
+        }
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("kraken-feed-{name}-{}", std::process::id()))
+    }
+
+    struct FailingTransport {
+        calls: AtomicUsize,
+        fail: usize,
+    }
+
+    impl JsonEachRowTransport for FailingTransport {
+        fn send_batch(&self, _endpoint: String, _body: String) -> TransportFuture {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let fail = self.fail;
+            Box::pin(async move {
+                if call < fail { Err(format!("offline-{call}")) } else { Ok(()) }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn fanout_roundtrip_and_disabled_clickhouse() {
+        let path = temp_path("roundtrip");
+        let sink = FanoutSink::start(PersistenceConfig::new(&path).with_batch_size(8), None::<Arc<FailingTransport>>).unwrap();
+        assert_eq!(sink.submit(event(1)).await.unwrap(), 0);
+        sink.submit(event(2)).await.unwrap();
+        sink.flush().await.unwrap();
+        let records: Vec<JournalRecord> = read_records_from_path_async(&path).await.unwrap();
+        assert_eq!(records.len(), 2);
+        sink.shutdown().await.unwrap();
+        let _ = tokio::fs::remove_file(path).await;
+    }
+
+    #[tokio::test]
+    async fn bounded_try_submit_reports_saturation() {
+        let path = temp_path("bounded");
+        let sink = FanoutSink::start(PersistenceConfig::new(&path).with_queue_capacity(1), None::<Arc<FailingTransport>>).unwrap();
+        sink.try_submit(event(1)).unwrap();
+        assert!(matches!(sink.try_submit(event(2)), Err(PersistenceError::QueueFull)));
+        sink.shutdown().await.unwrap();
+        let _ = tokio::fs::remove_file(path).await;
+    }
+
+    #[tokio::test]
+    async fn transport_failure_is_retried_and_reported() {
+        let path = temp_path("failure");
+        let transport = Arc::new(FailingTransport { calls: AtomicUsize::new(0), fail: 3 });
+        let config = PersistenceConfig::new(&path)
+            .with_clickhouse(ClickHouseConfig::kraken_eu("http://offline"))
+            .with_clickhouse_retries(2);
+        let sink = FanoutSink::start(config, Some(transport.clone())).unwrap();
+        sink.submit(event(1)).await.unwrap();
+        assert!(matches!(sink.flush().await, Err(PersistenceError::Transport(_))));
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 3);
+        let _ = sink.shutdown().await;
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}

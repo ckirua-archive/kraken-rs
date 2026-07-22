@@ -181,17 +181,129 @@ impl Default for FuturesWsSession { fn default() -> Self { Self::with_default_co
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SpotFeed { Book, Trades, Ticker }
-impl SpotFeed { fn as_str(self) -> &'static str { match self { Self::Book => "book", Self::Trades => "trade", Self::Ticker => "ticker" } } }
+impl SpotFeed {
+    pub const fn as_str(self) -> &'static str { match self { Self::Book => "book", Self::Trades => "trade", Self::Ticker => "ticker" } }
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SpotSubscription { pub feed: SpotFeed, pub symbols: Vec<String> }
-impl SpotSubscription { pub fn new<I, S>(feed: SpotFeed, symbols: I) -> Result<Self, crate::config::WsConfigError> where I: IntoIterator<Item = S>, S: Into<String> { let symbols = symbols.into_iter().map(Into::into).collect::<Vec<_>>(); if symbols.is_empty() { return Err(crate::config::WsConfigError::EmptySymbols); } if symbols.iter().any(|s| s.trim().is_empty()) { return Err(crate::config::WsConfigError::EmptySymbol); } Ok(Self { feed, symbols }) } }
-pub fn encode_spot_v2_subscribe(subscription: &SpotSubscription) -> Result<String, SessionError> { Ok(serde_json::to_string(&json!({"method":"subscribe", "params":{"channel":subscription.feed.as_str(), "symbol":subscription.symbols}}))?) }
-pub fn encode_spot_v2_unsubscribe(subscription: &SpotSubscription) -> Result<String, SessionError> { Ok(serde_json::to_string(&json!({"method":"unsubscribe", "params":{"channel":subscription.feed.as_str(), "symbol":subscription.symbols}}))?) }
+impl SpotSubscription {
+    pub fn new<I, S>(feed: SpotFeed, symbols: I) -> Result<Self, crate::config::WsConfigError>
+    where I: IntoIterator<Item = S>, S: Into<String> {
+        let symbols = symbols.into_iter().map(Into::into).collect::<Vec<_>>();
+        if symbols.is_empty() { return Err(crate::config::WsConfigError::EmptySymbols); }
+        if symbols.iter().any(|s| s.trim().is_empty()) { return Err(crate::config::WsConfigError::EmptySymbol); }
+        Ok(Self { feed, symbols })
+    }
+}
+pub fn encode_spot_v2_subscribe(subscription: &SpotSubscription) -> Result<String, SessionError> {
+    Ok(serde_json::to_string(&json!({"method":"subscribe", "params":{"channel":subscription.feed.as_str(), "symbol":subscription.symbols}}))?)
+}
+pub fn encode_spot_v2_unsubscribe(subscription: &SpotSubscription) -> Result<String, SessionError> {
+    Ok(serde_json::to_string(&json!({"method":"unsubscribe", "params":{"channel":subscription.feed.as_str(), "symbol":subscription.symbols}}))?)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpotSubscriptionAck {
+    pub success: bool,
+    pub channel: Option<String>,
+    pub symbols: Vec<String>,
+    pub error: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpotUpdate {
+    Subscription(SpotSubscriptionAck),
+    Data(Value),
+    Heartbeat,
+    Unknown(Value),
+}
+pub fn decode_spot_v2_message(text: &str) -> Result<SpotUpdate, SessionError> {
+    let value: Value = serde_json::from_str(text)?;
+    if value.get("method").and_then(Value::as_str) == Some("subscribe")
+        || value.get("success").is_some() && value.get("result").is_some()
+        || value.get("error").is_some() {
+        let success = value.get("success").and_then(Value::as_bool).unwrap_or(false)
+            && value.get("error").is_none();
+        let result = value.get("result").and_then(Value::as_object);
+        let channel = result.and_then(|r| r.get("channel")).and_then(Value::as_str)
+            .or_else(|| value.get("channel").and_then(Value::as_str)).map(str::to_owned);
+        let symbols = result.and_then(|r| r.get("symbol")).or_else(|| value.get("symbol"))
+            .and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+        let error = value.get("error").and_then(Value::as_str).or_else(|| value.get("message").and_then(Value::as_str)).map(str::to_owned);
+        return Ok(SpotUpdate::Subscription(SpotSubscriptionAck { success, channel, symbols, error }));
+    }
+    if value.get("method").and_then(Value::as_str) == Some("heartbeat")
+        || value.get("channel").and_then(Value::as_str) == Some("heartbeat") {
+        return Ok(SpotUpdate::Heartbeat);
+    }
+    if value.get("channel").and_then(Value::as_str).is_some() && value.get("data").is_some() {
+        return Ok(SpotUpdate::Data(value));
+    }
+    Ok(SpotUpdate::Unknown(value))
+}
 
 pub struct SpotWsV2Connection { socket: WebSocketStream<MaybeTlsStream<TcpStream>> }
-impl SpotWsV2Connection { pub async fn send_subscription(&mut self, subscription: &SpotSubscription) -> Result<(), SessionError> { self.socket.send(Message::Text(encode_spot_v2_subscribe(subscription)?.into())).await.map_err(|e| SessionError::WebSocket(e.to_string())) } }
+impl SpotWsV2Connection {
+    pub async fn send_subscription(&mut self, subscription: &SpotSubscription) -> Result<(), SessionError> {
+        self.socket.send(Message::Text(encode_spot_v2_subscribe(subscription)?.into())).await.map_err(|e| SessionError::WebSocket(e.to_string()))
+    }
+    pub async fn next_update(&mut self) -> Result<Option<SpotUpdate>, SessionError> {
+        while let Some(message) = self.socket.next().await {
+            match message.map_err(|e| SessionError::WebSocket(e.to_string()))? {
+                Message::Text(text) => return Ok(Some(decode_spot_v2_message(&text)?)),
+                Message::Ping(payload) => { self.socket.send(Message::Pong(payload)).await.map_err(|e| SessionError::WebSocket(e.to_string()))?; }
+                Message::Close(_) => return Ok(None),
+                Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
+            }
+        }
+        Ok(None)
+    }
+    pub async fn close(mut self) -> Result<(), SessionError> {
+        self.socket.close(None).await.map_err(|e| SessionError::WebSocket(e.to_string()))
+    }
+}
 pub struct SpotWsV2Session { pub config: SpotWsV2Config }
-impl SpotWsV2Session { pub fn new(config: SpotWsV2Config) -> Result<Self, SessionError> { config.validate()?; Ok(Self { config }) } pub async fn connect(&self) -> Result<SpotWsV2Connection, SessionError> { self.config.validate()?; let (socket, _) = connect_async(self.config.endpoint.as_str()).await.map_err(|e| SessionError::WebSocket(e.to_string()))?; Ok(SpotWsV2Connection { socket }) } }
+impl SpotWsV2Session {
+    pub fn new(config: SpotWsV2Config) -> Result<Self, SessionError> { config.validate()?; Ok(Self { config }) }
+    pub async fn connect(&self) -> Result<SpotWsV2Connection, SessionError> {
+        self.config.validate()?;
+        let (socket, _) = connect_async(self.config.endpoint.as_str()).await.map_err(|e| SessionError::WebSocket(e.to_string()))?;
+        Ok(SpotWsV2Connection { socket })
+    }
+    pub async fn run<F, Fut>(&self, subscriptions: Vec<SpotSubscription>, mut shutdown: watch::Receiver<bool>, mut on_update: F) -> Result<(), SessionError>
+    where F: FnMut(SpotUpdate) -> Fut, Fut: Future<Output = ()> {
+        self.config.validate()?;
+        let mut attempts = 0usize;
+        loop {
+            if *shutdown.borrow() { return Ok(()); }
+            let mut connection = match tokio::select! {
+                result = self.connect() => result,
+                result = shutdown.changed() => { let _ = result; return Ok(()); }
+            } {
+                Ok(connection) => connection,
+                Err(error) => {
+                    attempts += 1;
+                    if attempts >= self.config.reconnect.max_attempts { return Err(SessionError::ReconnectExhausted(attempts)); }
+                    tokio::select! { _ = tokio::time::sleep(self.config.reconnect.delay(attempts - 1)) => {}, result = shutdown.changed() => { let _ = result; return Ok(()); } }
+                    let _ = error;
+                    continue;
+                }
+            };
+            attempts = 0;
+            for subscription in &subscriptions { connection.send_subscription(subscription).await?; }
+            loop {
+                let next = tokio::select! {
+                    update = connection.next_update() => update?,
+                    result = shutdown.changed() => { let _ = result; return Ok(()); }
+                };
+                let Some(update) = next else { break; };
+                on_update(update).await;
+            }
+            attempts += 1;
+            if attempts >= self.config.reconnect.max_attempts { return Err(SessionError::ReconnectExhausted(attempts)); }
+            tokio::select! { _ = tokio::time::sleep(self.config.reconnect.delay(attempts - 1)) => {}, result = shutdown.changed() => { let _ = result; return Ok(()); } }
+        }
+    }
+}
 impl Default for SpotWsV2Session { fn default() -> Self { Self { config: SpotWsV2Config::default() } } }
 
 fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }

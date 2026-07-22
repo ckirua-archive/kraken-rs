@@ -6,12 +6,14 @@
 
 ## Current scope
 
-The v1 implementation is present across the Rust workspace: scaffolded
-`kraken-*` crates, futures-first discovery and streaming, normalization and
-listeners, budgeted spot fill, persistence, and local deployment artifacts.
-`kraken-feed` remains the binary target. This status records implementation
-that is present in the repository; it does not claim an external production
-deployment or legal/account eligibility.
+The v1 implementation is present across the Rust workspace: typed Futures
+discovery and streaming, bounded Spain spot selection with Spot WS v2 live
+orchestration, normalization and listeners, journal-first persistence fanout,
+an optional ClickHouse transport, deterministic offline fault coverage, and
+Prometheus/systemd deployment artifacts. `kraken-feed` remains the binary
+target. This status records implemented repository code and observed
+validation; it does not claim an external production deployment or legal/account
+eligibility.
 
 Live upstream discovery, WebSocket sessions, and the TCP/health runtime are
 explicitly guarded by `KRAKEN_FEED_LIVE=true`. Non-live execution remains the
@@ -21,36 +23,38 @@ safe configuration-reporting path.
 |-------|--------|
 | Private GitHub repo + handoff plan | done |
 | Workspace scaffold (`kraken-*` crates) | done (implemented) |
-| Futures `type`-filter registry + spot budget | done (implemented) |
-| Futures REST discovery + WS session | done (implemented; live guarded) |
-| Normalize + MessagePack TCP `:6203` + health `:6204` | done (implemented; live guarded) |
-| Budgeted ES spot fill | done (implemented after futures) |
-| Journal + ClickHouse (`kraken_eu`) | done (implemented) |
-| systemd / env / runtime docs | done (repository artifacts) |
+| Futures typed registry, REST discovery + WS session | done (implemented; live guarded) |
+| Bounded ES spot selection + Spot WS v2 orchestration | done (implemented; live guarded) |
+| Normalize + MessagePack TCP + health/readiness/metrics | done (implemented; live guarded) |
+| Journal-first persistence fanout | done (implemented) |
+| Optional ClickHouse transport (`kraken_eu`) | done (implemented; live insertion untested) |
+| Deterministic offline fault coverage | done (implemented; included in 30 tests) |
+| Prometheus / systemd / env / runtime artifacts | done (repository artifacts) |
  
 ## Live validation evidence
 
-On 2026-07-22, a bounded live smoke/soak run exercised the implemented
-Futures-first runtime with isolated validation ports `16203` (feed TCP) and
-`16204` (health HTTP), `KRAKEN_FUTURES_MAX_INSTRUMENTS=2`, and
-`KRAKEN_SPOT_ENABLED=false`. These settings were validation-only and are not
-production defaults.
+On 2026-07-22, a bounded live validation run exercised Futures ingestion,
+bounded ES spot selection, and Spot WS v2 orchestration with isolated
+validation-only ports `16303` (feed TCP) and `16304` (health HTTP). It used
+`KRAKEN_FUTURES_MAX_INSTRUMENTS=2`, `KRAKEN_SPOT_ENABLED=true`, and
+`KRAKEN_SPOT_MAX_PAIRS=2`; it wrote to the validation-only journal
+`/tmp/kraken-feed-validation.journal`. These ports, settings, and journal path
+are validation-only and are not production defaults.
 
-- Public Futures REST discovery succeeded.
-- A direct Futures WebSocket `/ws/v1` connection returned HTTP 101 and a
-  subscription acknowledgement for `PI_XBTUSD`; the wired `kraken-feed`
-  runtime launched Futures WebSocket ingestion.
-- `/healthz` returned 200 and `/readyz` reached `ready=true`.
-- Six five-second metrics samples showed events increasing from 21 through
-  297, with zero unknown events.
-- TCP `16203` returned valid length-prefixed MessagePack frames of 113–171
-  bytes.
-- After a process restart, readiness recovered to `ready=true` with events at
-  21 and another valid TCP frame.
+- `/healthz` returned 200 and `/readyz` returned `ready=true`.
+- After 8 seconds, `/metrics` reported `events=94` and `unknown=0`.
+- The journal grew to `22,095` bytes and contained a framed MessagePack
+  payload.
 
-The ClickHouse sink was not live-tested. An upstream disconnect-triggered
-reconnect was covered by offline WebSocket tests; it was not forced against
-production.
+The live observations above are validation evidence, not production evidence.
+Deterministic fault tests are offline-only and are included in the 30 passing
+workspace tests; they cover failure behavior without forcing faults against
+production. ClickHouse live insertion remains untested.
+
+Production installation remains untested. `systemd-analyze verify
+deploy/kraken-feed.service` reported only the expected failure that the target
+binary is not installed at `/opt/kraken-rs/bin/kraken-feed` in this workspace;
+this is not evidence of an installed or running production unit.
 
 ## Recommended v1 universe (revised)
 
@@ -72,11 +76,12 @@ production.
 2. `feat/types-registry` — landed
 3. `feat/ws-futures` — landed
 4. `feat/normalize-tcp` — landed
-5. `feat/ws-spot-fill` — landed
-6. `feat/persist` — landed
-7. `feat/deploy-docs` — landed
+5. `feat/ws-spot-fill` — landed (Spot WS v2 orchestration)
+6. `feat/persist` — landed (journal-first fanout and optional ClickHouse transport)
+7. `feat/deploy-docs` — landed (Prometheus/systemd artifacts)
 
-Workspace gate: `cargo test --workspace` is green.
+Observed implementation gates: `cargo test --workspace` — 30 passed;
+`cargo check --workspace` — OK.
 
 ## Non-goals
 
