@@ -1,7 +1,9 @@
+use std::fmt;
 use std::path::PathBuf;
 use kraken_types::{FuturesFilter, SpotFilter};
 use std::{env, time::Duration};
 use thiserror::Error;
+
 
 pub const DEFAULT_FEED_PORT: u16 = 6203;
 pub const DEFAULT_HEALTH_PORT: u16 = 6204;
@@ -16,9 +18,11 @@ pub enum ConfigError {
     InvalidValue { key: &'static str, value: String, expected: &'static str },
     #[error("invalid {key} value {value:?}")]
     InvalidNumber { key: &'static str, value: String },
+    #[error("{key} is required when ClickHouse is enabled")]
+    MissingClickHouseValue { key: &'static str },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FeedConfig {
     pub feed_host: String,
     pub feed_port: u16,
@@ -38,10 +42,52 @@ pub struct FeedConfig {
     pub journal_path: PathBuf,
     pub persistence_queue_capacity: usize,
     pub persistence_batch_size: usize,
+    pub clickhouse_enabled: bool,
+    pub clickhouse_host: String,
+    pub clickhouse_http_port: u16,
+    pub clickhouse_user: String,
+    pub clickhouse_password: String,
+    pub clickhouse_database: String,
     pub live: bool,
     pub futures_filter: FuturesFilter,
     pub spot_filter: SpotFilter,
 }
+
+impl fmt::Debug for FeedConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FeedConfig")
+            .field("feed_host", &self.feed_host)
+            .field("feed_port", &self.feed_port)
+            .field("health_host", &self.health_host)
+            .field("health_port", &self.health_port)
+            .field("futures_rest_url", &self.futures_rest_url)
+            .field("spot_rest_url", &self.spot_rest_url)
+            .field("futures_ws_url", &self.futures_ws_url)
+            .field("spot_ws_url", &self.spot_ws_url)
+            .field("metadata_refresh", &self.metadata_refresh)
+            .field("futures_max_instruments", &self.futures_max_instruments)
+            .field("spot_max_pairs", &self.spot_max_pairs)
+            .field("spot_enabled", &self.spot_enabled)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("tcp_max_frame_bytes", &self.tcp_max_frame_bytes)
+            .field("trade_capacity", &self.trade_capacity)
+            .field("journal_path", &self.journal_path)
+            .field("persistence_queue_capacity", &self.persistence_queue_capacity)
+            .field("persistence_batch_size", &self.persistence_batch_size)
+            .field("clickhouse_enabled", &self.clickhouse_enabled)
+            .field("clickhouse_host", &self.clickhouse_host)
+            .field("clickhouse_http_port", &self.clickhouse_http_port)
+            .field("clickhouse_user", &self.clickhouse_user)
+            .field("clickhouse_password", &"<redacted>")
+            .field("clickhouse_database", &self.clickhouse_database)
+            .field("live", &self.live)
+            .field("futures_filter", &self.futures_filter)
+            .field("spot_filter", &self.spot_filter)
+            .finish()
+    }
+}
+
 
 impl Default for FeedConfig {
     fn default() -> Self {
@@ -64,6 +110,12 @@ impl Default for FeedConfig {
             journal_path: PathBuf::from("kraken-feed.journal"),
             persistence_queue_capacity: 1024,
             persistence_batch_size: 128,
+            clickhouse_enabled: false,
+            clickhouse_host: String::new(),
+            clickhouse_http_port: 8123,
+            clickhouse_user: String::new(),
+            clickhouse_password: String::new(),
+            clickhouse_database: "kraken_eu".into(),
             live: false,
             futures_filter: FuturesFilter::default(),
             spot_filter: SpotFilter::default(),
@@ -90,6 +142,25 @@ impl FeedConfig {
         if let Some(v) = get("KRAKEN_SPOT_MAX_PAIRS") { c.spot_max_pairs = usize_value("KRAKEN_SPOT_MAX_PAIRS", v)?; }
         c.spot_filter = c.spot_filter.clone().with_max_pairs(c.spot_max_pairs);
         if let Some(v) = get("KRAKEN_SPOT_ENABLED") { c.spot_enabled = boolean("KRAKEN_SPOT_ENABLED", v)?; }
+        if let Some(v) = get("KRAKEN_CLICKHOUSE_ENABLED") { c.clickhouse_enabled = boolean("KRAKEN_CLICKHOUSE_ENABLED", v)?; }
+        if c.clickhouse_enabled {
+            c.clickhouse_host = get("CLICKHOUSE_HOST")
+                .ok_or(ConfigError::MissingClickHouseValue { key: "CLICKHOUSE_HOST" })
+                .and_then(|v| nonempty("CLICKHOUSE_HOST", v))?;
+            c.clickhouse_http_port = get("CLICKHOUSE_HTTP_PORT")
+                .map(|v| port("CLICKHOUSE_HTTP_PORT", v))
+                .transpose()?
+                .unwrap_or(8123);
+            c.clickhouse_user = get("CLICKHOUSE_USER")
+                .ok_or(ConfigError::MissingClickHouseValue { key: "CLICKHOUSE_USER" })
+                .and_then(|v| nonempty("CLICKHOUSE_USER", v))?;
+            c.clickhouse_password = get("CLICKHOUSE_PASSWORD")
+                .ok_or(ConfigError::MissingClickHouseValue { key: "CLICKHOUSE_PASSWORD" })
+                .and_then(|v| nonempty("CLICKHOUSE_PASSWORD", v))?;
+            if let Some(v) = get("CLICKHOUSE_DATABASE") {
+                c.clickhouse_database = nonempty("CLICKHOUSE_DATABASE", v)?;
+            }
+        }
         if let Some(v) = get("KRAKEN_MAX_RESPONSE_BYTES") { c.max_response_bytes = usize_value("KRAKEN_MAX_RESPONSE_BYTES", v)?; }
         if let Some(v) = get("KRAKEN_TCP_MAX_FRAME_BYTES") { c.tcp_max_frame_bytes = usize_value("KRAKEN_TCP_MAX_FRAME_BYTES", v)?; }
         if let Some(v) = get("KRAKEN_TRADE_CAPACITY") { c.trade_capacity = usize_value("KRAKEN_TRADE_CAPACITY", v)?; }

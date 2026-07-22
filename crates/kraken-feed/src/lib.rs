@@ -20,11 +20,12 @@ use kraken_feed_ws::{
     FuturesUpdate, FuturesWsConfig, FuturesWsSession, SpotFeed, SpotSubscription, SpotUpdate,
     SpotWsV2Config, SpotWsV2Session,
 };
+use kraken_clickhouse::ClickHouseConfig;
 use kraken_types::{FeedChannel, MarketKind, SubscriptionKey, SymbolRegistry};
-use persistence::{FanoutSink, PersistenceConfig};
+use persistence::{FanoutSink, PersistenceConfig, ReqwestClickHouseTransport};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, RwLock};
 
 /// Compose loopback servers with the futures websocket ingestion task. Live mode
@@ -37,11 +38,50 @@ pub async fn run_live(config: FeedConfig, registry: SymbolRegistry) -> Result<()
         FeedCore::from_registry(futures_registry)
             .map_err(|e| std::io::Error::other(e.to_string()))?,
     ));
-    let sink = FanoutSink::start_journal(
-        PersistenceConfig::new(config.journal_path.clone())
-            .with_queue_capacity(config.persistence_queue_capacity)
-            .with_batch_size(config.persistence_batch_size),
-    )
+    let persistence = PersistenceConfig::new(config.journal_path.clone())
+        .with_queue_capacity(config.persistence_queue_capacity)
+        .with_batch_size(config.persistence_batch_size);
+    let sink = if config.clickhouse_enabled {
+        if config.clickhouse_host.trim().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "CLICKHOUSE_HOST is required when ClickHouse is enabled",
+            ));
+        }
+        if config.clickhouse_user.trim().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "CLICKHOUSE_USER is required when ClickHouse is enabled",
+            ));
+        }
+        if config.clickhouse_password.trim().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "CLICKHOUSE_PASSWORD is required when ClickHouse is enabled",
+            ));
+        }
+        let endpoint = format!(
+            "http://{}:{}",
+            config.clickhouse_host, config.clickhouse_http_port
+        );
+        let clickhouse = ClickHouseConfig::new(
+            endpoint,
+            config.clickhouse_database.clone(),
+            "feed_events",
+        );
+        let transport = ReqwestClickHouseTransport::new(
+            config.clickhouse_user.clone(),
+            config.clickhouse_password.clone(),
+            Duration::from_secs(30),
+        )
+        .map_err(|e| std::io::Error::other(format!("ClickHouse transport setup failed: {e}")))?;
+        FanoutSink::start(
+            persistence.with_clickhouse(clickhouse),
+            Some(Arc::new(transport)),
+        )
+    } else {
+        FanoutSink::start_journal(persistence)
+    }
     .map_err(|e| std::io::Error::other(e.to_string()))?;
     let feed_listener = tokio::net::TcpListener::bind((config.feed_host.as_str(), config.feed_port)).await?;
     let health_listener = tokio::net::TcpListener::bind((config.health_host.as_str(), config.health_port)).await?;

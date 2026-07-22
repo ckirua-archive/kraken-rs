@@ -15,8 +15,97 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use thiserror::Error;
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
+
+const MAX_CLICKHOUSE_RESPONSE_BYTES: usize = 16 * 1024;
+
+/// HTTP transport for ClickHouse's JSONEachRow endpoint.
+///
+/// The client is configured with a total request timeout and sends every
+/// batch using HTTP Basic authentication. Response bodies are consumed with a
+/// hard bound so an unexpected server response cannot consume unbounded memory.
+#[derive(Clone)]
+pub struct ReqwestClickHouseTransport {
+    client: reqwest::Client,
+    user: String,
+    password: String,
+    timeout: Duration,
+}
+
+impl ReqwestClickHouseTransport {
+    pub fn new(
+        user: impl Into<String>,
+        password: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<Self, reqwest::Error> {
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self {
+            client,
+            user: user.into(),
+            password: password.into(),
+            timeout,
+        })
+    }
+}
+
+impl JsonEachRowTransport for ReqwestClickHouseTransport {
+    fn send_batch(&self, endpoint: String, body: String) -> TransportFuture {
+        let client = self.client.clone();
+        let user = self.user.clone();
+        let password = self.password.clone();
+        let timeout = self.timeout;
+        Box::pin(async move {
+            let response = client
+                .post(endpoint)
+                .basic_auth(user, Some(password))
+                .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
+                .body(body)
+                .send()
+                .await
+                .map_err(|error| {
+                    if error.is_timeout() {
+                        format!("ClickHouse request timed out after {timeout:?}")
+                    } else {
+                        format!("ClickHouse HTTP request failed: {error}")
+                    }
+                })?;
+            let status = response.status();
+            let response_body = match read_bounded_response(response).await {
+                Ok(body) => body,
+                Err(error) if !status.is_success() => {
+                    return Err(format!("ClickHouse HTTP {status}: {error}"));
+                }
+                Err(error) => return Err(error),
+            };
+            if !status.is_success() {
+                return Err(format!("ClickHouse HTTP {status}: {response_body}"));
+            }
+            Ok(())
+        })
+    }
+}
+
+async fn read_bounded_response(mut response: reqwest::Response) -> Result<String, String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("failed reading ClickHouse response body: {error}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_CLICKHOUSE_RESPONSE_BYTES {
+            return Err(format!(
+                "ClickHouse response body exceeds {MAX_CLICKHOUSE_RESPONSE_BYTES} bytes"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
 
 /// Boxed asynchronous ClickHouse transport, deliberately independent of an
 /// HTTP client so offline tests can deterministically fail or retry requests.
@@ -302,6 +391,8 @@ mod tests {
     use super::*;
     use kraken_journal::read_records_from_path_async;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
 
     fn event(sequence: u64) -> FeedEvent {
         FeedEvent::Trade {
@@ -310,6 +401,39 @@ mod tests {
             quantity: 1.0,
             timestamp_ms: sequence,
         }
+    }
+
+    async fn read_request(stream: &mut TcpStream) -> Vec<u8> {
+        let mut request = Vec::new();
+        let header_end;
+        let content_length;
+        loop {
+            let mut chunk = [0_u8; 1024];
+            let count = stream.read(&mut chunk).await.unwrap();
+            assert!(count > 0, "mock server received an incomplete request");
+            request.extend_from_slice(&chunk[..count]);
+            if let Some(offset) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                header_end = offset + 4;
+                let headers = String::from_utf8_lossy(&request[..offset]);
+                content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                break;
+            }
+        }
+        while request.len() < header_end + content_length {
+            let mut chunk = [0_u8; 1024];
+            let count = stream.read(&mut chunk).await.unwrap();
+            assert!(count > 0, "mock server received an incomplete request body");
+            request.extend_from_slice(&chunk[..count]);
+        }
+        request.truncate(header_end + content_length);
+        request
     }
 
     fn temp_path(name: &str) -> PathBuf {
@@ -367,5 +491,63 @@ mod tests {
         assert_eq!(transport.calls.load(Ordering::SeqCst), 3);
         let _ = sink.shutdown().await;
         let _ = tokio::fs::remove_file(path).await;
+    }
+
+    #[tokio::test]
+    async fn reqwest_transport_posts_basic_auth_and_json_each_row() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await;
+            let request_text = String::from_utf8(request).unwrap();
+            assert!(request_text.contains("authorization: Basic dXNlcjpwYXNz"));
+            assert!(request_text.contains("content-type: application/x-ndjson"));
+            assert!(request_text.ends_with("{\"event\":\"trade\"}\n"));
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let transport =
+            ReqwestClickHouseTransport::new("user", "pass", Duration::from_secs(5)).unwrap();
+        transport
+            .send_batch(endpoint, "{\"event\":\"trade\"}\n".to_owned())
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reqwest_transport_bounds_non_success_response_body() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut stream).await;
+            let _ = stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n",
+                        MAX_CLICKHOUSE_RESPONSE_BYTES + 1
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            let _ = stream
+                .write_all(&vec![b'x'; MAX_CLICKHOUSE_RESPONSE_BYTES + 1])
+                .await;
+        });
+
+        let transport =
+            ReqwestClickHouseTransport::new("user", "pass", Duration::from_secs(5)).unwrap();
+        let error = transport
+            .send_batch(endpoint, "{}\n".to_owned())
+            .await
+            .unwrap_err();
+        assert!(error.contains("ClickHouse HTTP 500"));
+        assert!(error.contains("exceeds"));
+        server.await.unwrap();
     }
 }

@@ -27,7 +27,7 @@ safe configuration-reporting path.
 | Bounded ES spot selection + Spot WS v2 orchestration | done (implemented; live guarded) |
 | Normalize + MessagePack TCP + health/readiness/metrics | done (implemented; live guarded) |
 | Journal-first persistence fanout | done (implemented) |
-| Optional ClickHouse transport (`kraken_eu`) | done (implemented; direct DB smoke validated, feed-managed transport untested) |
+| Optional ClickHouse HTTP transport (`kraken_eu`) | done (implemented; direct schema/DB and live feed-managed HTTP smoke validated; production deployment and long-term durability untested) |
 | Deterministic offline fault coverage | done (implemented; included in 30 tests) |
 | Prometheus / systemd / env / runtime artifacts | done (repository artifacts) |
  
@@ -57,19 +57,39 @@ journal, after 20 seconds `ready=true`, events were `824`, `unknown=0`, and
 the journal was `974,096` bytes. Both processes were stopped. This exercised
 feed futures+spot runtime continuity, not ClickHouse transport.
 
-Observed using `~/.env` ClickHouse settings without exposing secrets:
-`clickhouse-client` connected to `127.0.0.1:9000` as configured user; the
-native ClickHouse endpoint responded with version `26.6.1.1193`. `schema.sql`
-created `kraken_eu` and `feed_events` successfully. Validation row sequence
-`900000001` round-tripped: it was inserted and queried back successfully. This
-was a direct ClickHouse insertion smoke, not the feed's optional transport;
-runtime ClickHouse transport remains disabled by default.
+A separate local ClickHouse smoke validated the native interface at its
+documented `CLICKHOUSE_PORT=9000` endpoint. The schema created `kraken_eu` and
+`feed_events`, and a validation row round-tripped successfully. This validated
+the ClickHouse installation and schema, not the feed's HTTP transport.
+
+On 2026-07-22, a bounded ClickHouse-enabled live smoke run enabled the optional
+feed-managed HTTP transport with `KRAKEN_CLICKHOUSE_ENABLED=true`,
+`CLICKHOUSE_HTTP_PORT=8123`, and `CLICKHOUSE_DATABASE=kraken_eu`. It used
+`KRAKEN_FUTURES_MAX_INSTRUMENTS=2`, `KRAKEN_SPOT_ENABLED=true`, and
+`KRAKEN_SPOT_MAX_PAIRS=2`, with isolated validation-only ports `16503`
+(feed TCP) and `16504` (health HTTP), and journal
+`/tmp/kraken-clickhouse-live.journal`. Credentials and host values were kept
+private and were supplied out of band.
+
+- `/healthz` returned 200 and `/readyz` returned `ready=true`.
+- After 12 seconds, `/metrics` reported `events=58` and `unknown=0`.
+- The journal was `9,337` bytes at that observation and `29,400` bytes after
+  the process stopped.
+- While the process ran, feed-managed JSONEachRow rows arrived in
+  `kraken_eu.feed_events`. The final table contained 180 rows total. The
+  prior direct validation row was the sequence boundary `900000001`; the 179
+  feed rows all had sequence `<900000001`. Across the combined table, sequence
+  min was `0` and max was `900000001`. The feed rows covered 2 symbols and
+  included `book` and `book_update` events.
+
+Runtime ClickHouse remains disabled by default. The live smoke validates
+feed-managed HTTP delivery and sequence continuity, while production
+deployment and long-term durability remain untested.
 
 The live observations above are validation evidence, not production evidence.
 Deterministic fault tests are offline-only and are included in the 30 passing
 workspace tests; they cover failure behavior without forcing faults against
-production. Production systemd installation and feed-managed ClickHouse
-transport remain untested.
+production. Production systemd installation remains untested.
 
 `systemd-analyze verify deploy/kraken-feed.service` reported only the expected
 failure that the target binary is not installed at
@@ -85,10 +105,31 @@ installed or running production unit.
 - **Spot as fill**, `AssetPairs?country_code=ES` + hard `KRAKEN_SPOT_MAX_PAIRS` (majors / EUR+USD). Do **not** default-subscribe ~1259 online pairs.
 - Public futures MD ≠ proven ES-retail eligibility; spot ES filter remains the only solid public geo signal.
 
-## Ports
-
 - Feed TCP MessagePack: `127.0.0.1:6203`
 - Health HTTP: `127.0.0.1:6204` (`/healthz`, `/readyz`, `/metrics`)
+
+## Optional ClickHouse HTTP enablement
+
+ClickHouse is an explicit opt-in and the safe default is
+`KRAKEN_CLICKHOUSE_ENABLED=false`. When a reviewed deployment enables it, set
+`KRAKEN_CLICKHOUSE_ENABLED=true`, provide `CLICKHOUSE_HOST`, and use
+`CLICKHOUSE_HTTP_PORT` (default 8123 when enabled). This is the HTTP port;
+`CLICKHOUSE_PORT=9000` is the separate native protocol and must not be used by
+the feed-managed transport.
+
+Use the isolated `CLICKHOUSE_DATABASE=kraken_eu`. `CLICKHOUSE_USER` and
+`CLICKHOUSE_PASSWORD` are required with enablement and must be supplied out of
+band through a root-owned secret environment or systemd credential. No
+credentials belong in `deploy/kraken-feed.env.example` or this repository.
+
+The worker is journal-first: it durably appends each batch before sending the
+same records as an HTTP Basic Auth JSONEachRow request. Failed requests are
+retried twice by default, with bounded timeout and response/error bodies. On
+orderly shutdown, ingestion stops before `FanoutSink::shutdown` drains queued
+records and flushes the journal and enabled ClickHouse sink; shutdown errors
+must be treated as delivery failures. These runtime semantics are implemented;
+the live feed-managed HTTP smoke is validated, while production deployment and
+long-term durability remain untested.
 
 ## Implementation order
 
