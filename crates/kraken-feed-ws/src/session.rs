@@ -157,20 +157,58 @@ impl FuturesWsSession {
     pub fn reconcile(&mut self, registry: &SymbolRegistry) { self.desired = registry.symbols().iter().filter(|s| s.is_active() && s.key.kind == MarketKind::Future).flat_map(|s| { [FeedChannel::Book, FeedChannel::Trades, FeedChannel::Ticker, FeedChannel::Funding].into_iter().map(move |channel| SubscriptionKey::new(s.key.clone(), channel)) }).collect(); }
     pub async fn connect(&self) -> Result<FuturesWsConnection, SessionError> { self.config.validate()?; let (socket, _) = connect_async(self.config.endpoint.as_str()).await.map_err(|e| SessionError::WebSocket(e.to_string()))?; Ok(FuturesWsConnection { socket }) }
     pub async fn run<F, Fut>(&self, mut shutdown: watch::Receiver<bool>, mut on_update: F) -> Result<(), SessionError> where F: FnMut(FuturesUpdate) -> Fut, Fut: Future<Output = ()> {
-        self.config.validate()?; let mut attempts = 0usize;
+        self.config.validate()?;
+        let mut attempts = 0usize;
         loop {
             if *shutdown.borrow() { return Ok(()); }
-            let mut connection = match tokio::select! { result = self.connect() => result, result = shutdown.changed() => { let _ = result; return Ok(()) } } {
-                Ok(connection) => connection, Err(_error) => { attempts += 1; if attempts >= self.config.reconnect.max_attempts { return Err(SessionError::ReconnectExhausted(attempts)); } tokio::select! { _ = tokio::time::sleep(self.config.reconnect.delay(attempts - 1)) => {}, result = shutdown.changed() => { let _ = result; return Ok(()) } } continue; }
+            let mut connection = match tokio::select! {
+                result = self.connect() => result,
+                result = shutdown.changed() => { let _ = result; return Ok(()) }
+            } {
+                Ok(connection) => connection,
+                Err(_error) => {
+                    attempts += 1;
+                    if attempts >= self.config.reconnect.max_attempts { return Err(SessionError::ReconnectExhausted(attempts)); }
+                    tokio::select! { _ = tokio::time::sleep(self.config.reconnect.delay(attempts - 1)) => {}, result = shutdown.changed() => { let _ = result; return Ok(()) } }
+                    continue;
+                }
             };
             attempts = 0;
-            for key in &self.desired { connection.send_subscription(&FuturesSubscription::for_key(key).map_err(|reason| SessionError::InvalidSubscription { key: key.clone(), reason })?).await?; }
-            loop {
-                let received_at_ms = now_ms();
-                let next = tokio::select! { update = connection.next_update(received_at_ms) => update?, result = shutdown.changed() => { let _ = result; return Ok(()) } };
-                let Some(update) = next else { break; };
-                on_update(update).await;
+
+            let subscriptions_failed = {
+                let mut failed = false;
+                for key in &self.desired {
+                    let subscription = FuturesSubscription::for_key(key).map_err(|reason| SessionError::InvalidSubscription { key: key.clone(), reason })?;
+                    match connection.send_subscription(&subscription).await {
+                        Ok(()) => {}
+                        Err(SessionError::WebSocket(_)) => {
+                            failed = true;
+                            break;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                failed
+            };
+            if !subscriptions_failed {
+                loop {
+                    let received_at_ms = now_ms();
+                    let next = tokio::select! {
+                        update = connection.next_update(received_at_ms) => match update {
+                            Ok(next) => next,
+                            Err(SessionError::WebSocket(_)) => break,
+                            Err(error) => return Err(error),
+                        },
+                        result = shutdown.changed() => { let _ = result; return Ok(()) }
+                    };
+                    let Some(update) = next else { break; };
+                    on_update(update).await;
+                }
             }
+
+            // A failed send/read can leave the stream in an unusable state. Close
+            // it before taking the same bounded reconnect path as a clean EOF.
+            let _ = connection.close().await;
             attempts += 1;
             if attempts >= self.config.reconnect.max_attempts { return Err(SessionError::ReconnectExhausted(attempts)); }
             tokio::select! { _ = tokio::time::sleep(self.config.reconnect.delay(attempts - 1)) => {}, result = shutdown.changed() => { let _ = result; return Ok(()) } }
@@ -282,27 +320,50 @@ impl SpotWsV2Session {
                 result = shutdown.changed() => { let _ = result; return Ok(()); }
             } {
                 Ok(connection) => connection,
-                Err(error) => {
+                Err(_error) => {
                     attempts += 1;
                     if attempts >= self.config.reconnect.max_attempts { return Err(SessionError::ReconnectExhausted(attempts)); }
                     tokio::select! { _ = tokio::time::sleep(self.config.reconnect.delay(attempts - 1)) => {}, result = shutdown.changed() => { let _ = result; return Ok(()); } }
-                    let _ = error;
                     continue;
                 }
             };
             attempts = 0;
-            for subscription in &subscriptions { connection.send_subscription(subscription).await?; }
-            loop {
-                let next = tokio::select! {
-                    update = connection.next_update() => update?,
-                    result = shutdown.changed() => { let _ = result; return Ok(()); }
-                };
-                let Some(update) = next else { break; };
-                on_update(update).await;
+
+            let subscriptions_failed = {
+                let mut failed = false;
+                for subscription in &subscriptions {
+                    match connection.send_subscription(subscription).await {
+                        Ok(()) => {}
+                        Err(SessionError::WebSocket(_)) => {
+                            failed = true;
+                            break;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                failed
+            };
+            if !subscriptions_failed {
+                loop {
+                    let next = tokio::select! {
+                        update = connection.next_update() => match update {
+                            Ok(next) => next,
+                            Err(SessionError::WebSocket(_)) => break,
+                            Err(error) => return Err(error),
+                        },
+                        result = shutdown.changed() => { let _ = result; return Ok(()); }
+                    };
+                    let Some(update) = next else { break; };
+                    on_update(update).await;
+                }
             }
+
+            // A failed send/read can leave the stream in an unusable state. Close
+            // it before taking the same bounded reconnect path as a clean EOF.
+            let _ = connection.close().await;
             attempts += 1;
             if attempts >= self.config.reconnect.max_attempts { return Err(SessionError::ReconnectExhausted(attempts)); }
-            tokio::select! { _ = tokio::time::sleep(self.config.reconnect.delay(attempts - 1)) => {}, result = shutdown.changed() => { let _ = result; return Ok(()); } }
+            tokio::select! { _ = tokio::time::sleep(self.config.reconnect.delay(attempts - 1)) => {}, result = shutdown.changed() => { let _ = result; return Ok(()) } }
         }
     }
 }

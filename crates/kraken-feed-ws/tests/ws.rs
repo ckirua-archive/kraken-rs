@@ -1,6 +1,13 @@
-use kraken_feed_ws::{decode_futures_message, decode_spot_v2_message, encode_futures_subscribe, encode_futures_unsubscribe, FuturesBookUpdate, FuturesFeed, FuturesSubscription, FuturesTickerUpdate, FuturesTradeUpdate, FuturesUpdate, FuturesWsConfig, MockTransport, SessionEvent, SpotUpdate, SpotWsV2Config, SubscriptionSession};
-use futures_util::StreamExt;
-use tokio::net::TcpListener;
+use kraken_feed_ws::{
+    decode_futures_message, decode_spot_v2_message, encode_futures_subscribe,
+    encode_futures_unsubscribe, FuturesBookUpdate, FuturesFeed, FuturesSubscription,
+    FuturesTickerUpdate, FuturesTradeUpdate, FuturesUpdate, FuturesWsConfig, FuturesWsSession,
+    MockTransport, ReconnectConfig, SessionEvent, SpotFeed, SpotSubscription, SpotUpdate,
+    SpotWsV2Config, SpotWsV2Session, SubscriptionSession,
+};
+use futures_util::{SinkExt, StreamExt};
+use std::{sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::Duration};
+use tokio::{net::TcpListener, sync::watch};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use kraken_types::{FeedChannel, MarketKey, MetadataSymbol, SubscriptionKey, SymbolRegistry};
 use serde_json::Value;
@@ -154,4 +161,105 @@ fn public_config_defaults_are_explicit_and_spot_is_unauthenticated() {
     assert_eq!(FuturesWsConfig::default().endpoint.as_str(), "wss://futures.kraken.com/ws/v1");
     assert_eq!(SpotWsV2Config::default().endpoint.as_str(), "wss://ws.kraken.com/v2");
     assert!(MarketKey::spot("XBT/USD").is_spot());
+}
+
+#[tokio::test]
+async fn futures_run_reconnects_after_read_reset_and_resubscribes() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (first, _) = listener.accept().await.unwrap();
+        let mut first = accept_async(first).await.unwrap();
+        assert!(matches!(first.next().await.unwrap().unwrap(), Message::Text(_)));
+        first.get_mut().set_zero_linger().unwrap();
+        drop(first);
+
+        let (second, _) = listener.accept().await.unwrap();
+        let mut second = accept_async(second).await.unwrap();
+        let Message::Text(text) = second.next().await.unwrap().unwrap() else {
+            panic!("expected futures subscription");
+        };
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["event"], "subscribe");
+        assert_eq!(value["feed"], "book");
+        second.send(Message::Text(
+            r#"{"feed":"trade","product_id":"PF_XBTUSD","price":"100","qty":"1","side":"buy","time":42}"#.into(),
+        )).await.unwrap();
+    });
+
+    let config = FuturesWsConfig::new(format!("ws://futures.kraken.com@{address}"))
+        .unwrap()
+        .with_reconnect(ReconnectConfig {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(1),
+        }).unwrap();
+    let mut session = FuturesWsSession::new(config).unwrap();
+    session.set_desired([SubscriptionKey::new(MarketKey::future("PF_XBTUSD"), FeedChannel::Book)]);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let updates = Arc::new(AtomicUsize::new(0));
+    let callback_updates = updates.clone();
+    let result = session.run(shutdown_rx, move |_update| {
+        let shutdown_tx = shutdown_tx.clone();
+        let updates = callback_updates.clone();
+        async move {
+            updates.fetch_add(1, Ordering::SeqCst);
+            let _ = shutdown_tx.send(true);
+        }
+    }).await;
+
+    assert!(result.is_ok());
+    assert_eq!(updates.load(Ordering::SeqCst), 1);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn spot_run_reconnects_after_read_reset_and_resubscribes() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (first, _) = listener.accept().await.unwrap();
+        let mut first = accept_async(first).await.unwrap();
+        assert!(matches!(first.next().await.unwrap().unwrap(), Message::Text(_)));
+        first.get_mut().set_zero_linger().unwrap();
+        drop(first);
+
+        let (second, _) = listener.accept().await.unwrap();
+        let mut second = accept_async(second).await.unwrap();
+        let Message::Text(text) = second.next().await.unwrap().unwrap() else {
+            panic!("expected spot subscription");
+        };
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["method"], "subscribe");
+        assert_eq!(value["params"]["channel"], "book");
+        assert_eq!(value["params"]["symbol"][0], "XBT/USD");
+        second.send(Message::Text(
+            r#"{"channel":"book","type":"snapshot","data":[]}"#.into(),
+        )).await.unwrap();
+    });
+
+    let config = SpotWsV2Config::new(format!("ws://ws.kraken.com@{address}"))
+        .unwrap()
+        .with_reconnect(ReconnectConfig {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(1),
+        }).unwrap();
+    let session = SpotWsV2Session::new(config).unwrap();
+    let subscriptions = vec![SpotSubscription::new(SpotFeed::Book, ["XBT/USD"]).unwrap()];
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let updates = Arc::new(AtomicUsize::new(0));
+    let callback_updates = updates.clone();
+    let result = session.run(subscriptions, shutdown_rx, move |_update| {
+        let shutdown_tx = shutdown_tx.clone();
+        let updates = callback_updates.clone();
+        async move {
+            updates.fetch_add(1, Ordering::SeqCst);
+            let _ = shutdown_tx.send(true);
+        }
+    }).await;
+
+    assert!(result.is_ok());
+    assert_eq!(updates.load(Ordering::SeqCst), 1);
+    server.await.unwrap();
 }

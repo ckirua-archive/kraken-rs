@@ -35,6 +35,13 @@ output with the operational evidence for the soak window.
 - `/readyz` remains `{"ready":true}` except during a documented upstream fault.
 - `kraken_feed_unknown_events_total` remains zero.
 - WebSocket reconnects are bounded and explainable.
+- A transient Futures or Spot WebSocket I/O/protocol disconnect is recovered
+  internally by reconnecting and resubscribing; readiness may go non-ready
+  during recovery and returns to ready after the required subscriptions are
+  restored, without a service restart.
+- Any service restart during the soak is attributable to exhausted configured
+  reconnect attempts or another fatal error, not to a single transient
+  WebSocket reset.
 - Journal bytes grow monotonically and remain within the available disk budget.
 - ClickHouse `feed_events FINAL` rows and journal-managed rows continue to grow.
 - No journal I/O errors, persistence worker failures, or unexplained restarts.

@@ -126,6 +126,22 @@ been applied. A running process, a successful TCP bind, or a liveness response
 is not enough. Discovery, subscription, and upstream errors must not be hidden
 by reporting ready.
 
+### WebSocket disconnect recovery
+
+Futures and Spot WebSocket sessions treat an upstream I/O or protocol error
+after connection as a disconnect. A transient reset therefore stays inside the
+session: it applies the configured bounded reconnect backoff, reconnects, and
+resubscribes the desired channels instead of terminating the feed task.
+
+Readiness may transition to non-ready while a session is disconnected or its
+subscriptions are being restored. It returns to ready only after the required
+discovery and Futures/Spot subscription state has been re-established. A
+single upstream reset is not a reason for systemd to restart the service.
+If systemd does restart `kraken-feed`, treat that as evidence to investigate
+exhausted configured reconnect attempts or another fatal startup/runtime error,
+not as the expected handling of a transient WebSocket reset.
+
+
 ## Observability
 
 The implemented health listener exposes:
