@@ -172,6 +172,11 @@ timeouts and response/error bodies make failures actionable without allowing
 unbounded memory use. If retries are exhausted, the journal remains the
 durable source, the failure is logged, and ingestion continues.
 
+The persistence queue is bounded. Futures and Spot callbacks await queue
+capacity instead of using a lossy nonblocking submission path; overload slows
+upstream processing rather than restarting the feed or silently dropping
+events. Monitor queue saturation through service latency and journal growth.
+
 On startup with ClickHouse enabled, the worker replays the existing journal in
 bounded batches before live ingestion. Replay is at-least-once: a failed batch
 is logged with its journal offset and remains durable for a later startup, while

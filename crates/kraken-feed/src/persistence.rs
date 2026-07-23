@@ -524,6 +524,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Notify;
 
     fn event(sequence: u64) -> FeedEvent {
         FeedEvent::Trade {
@@ -585,6 +586,26 @@ mod tests {
             })
         }
     }
+    struct BlockingTransport {
+        calls: AtomicUsize,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl JsonEachRowTransport for BlockingTransport {
+        fn send_batch(&self, _endpoint: String, _body: String) -> TransportFuture {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let started = Arc::clone(&self.started);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                if call == 0 {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                Ok(())
+            })
+        }
+    }
 
     struct RecordingTransport {
         calls: AtomicUsize,
@@ -626,6 +647,49 @@ mod tests {
         let sink = FanoutSink::start(PersistenceConfig::new(&path).with_queue_capacity(1), None::<Arc<FailingTransport>>).unwrap();
         sink.try_submit(event(1)).unwrap();
         assert!(matches!(sink.try_submit(event(2)), Err(PersistenceError::QueueFull)));
+        sink.shutdown().await.unwrap();
+        let _ = tokio::fs::remove_file(path).await;
+    }
+
+    #[tokio::test]
+    async fn submit_waits_for_queue_capacity_and_persists_after_worker_drains() {
+        let path = temp_path("submit-backpressure");
+        let transport = Arc::new(BlockingTransport {
+            calls: AtomicUsize::new(0),
+            started: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        });
+        let config = PersistenceConfig::new(&path)
+            .with_queue_capacity(1)
+            .with_batch_size(1)
+            .with_clickhouse(ClickHouseConfig::kraken_eu("http://offline"))
+            .with_clickhouse_retries(0);
+        let sink = FanoutSink::start(config, Some(transport.clone())).unwrap();
+
+        let first_request_started = transport.started.notified();
+        assert_eq!(sink.submit(event(1)).await.unwrap(), 0);
+        first_request_started.await;
+
+        assert_eq!(sink.submit(event(2)).await.unwrap(), 1);
+        let third_submit = sink.submit(event(3));
+        tokio::pin!(third_submit);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut third_submit)
+                .await
+                .is_err(),
+            "submit should wait while the bounded queue is full"
+        );
+
+        transport.release.notify_one();
+        assert_eq!(third_submit.await.unwrap(), 2);
+        sink.flush().await.unwrap();
+
+        let records: Vec<JournalRecord> = read_records_from_path_async(&path).await.unwrap();
+        assert_eq!(
+            records.iter().map(|record| record.sequence).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 3);
         sink.shutdown().await.unwrap();
         let _ = tokio::fs::remove_file(path).await;
     }

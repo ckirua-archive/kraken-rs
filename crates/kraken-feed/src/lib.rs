@@ -310,7 +310,7 @@ async fn run_futures_ingestion(
                     state.mark_connected();
                     state.apply_event(event.clone());
                     drop(state);
-                    if let Err(error) = callback_sink.try_submit(event.clone()) {
+                    if let Err(error) = callback_sink.submit(event.clone()).await {
                         *callback_error.lock().expect("adapter error mutex poisoned") =
                             Some(format!("persistence submission failed: {error}"));
                         let _ = callback_shutdown.send(true);
@@ -372,7 +372,7 @@ async fn run_spot_ingestion(
                     SpotUpdate::Data(value) => match normalize_spot_events(&value, now_ms()) {
                         Ok(events) => {
                             for event in events {
-                                if let Err(error) = callback_sink.try_submit(event.clone()) {
+                                if let Err(error) = callback_sink.submit(event.clone()).await {
                                     *callback_error.lock().expect("spot adapter error mutex poisoned") =
                                         Some(format!("persistence submission failed: {error}"));
                                     let _ = callback_shutdown.send(true);
